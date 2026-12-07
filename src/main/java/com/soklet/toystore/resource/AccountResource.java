@@ -26,15 +26,14 @@ import com.soklet.toystore.annotation.AuthorizationRequired;
 import com.soklet.toystore.model.api.request.AccountAuthenticateRequest;
 import com.soklet.toystore.model.api.response.AccountResponse;
 import com.soklet.toystore.model.api.response.AccountResponse.AccountResponseFactory;
-import com.soklet.toystore.model.auth.AccessToken;
-import com.soklet.toystore.model.auth.AccessToken.Audience;
-import com.soklet.toystore.model.auth.AccessToken.Scope;
+import com.soklet.toystore.model.auth.AccessTokens.Audience;
+import com.soklet.toystore.model.auth.AccessTokens.Scope;
 import com.soklet.toystore.model.db.Account;
 import com.soklet.toystore.service.AccountService;
+import com.soklet.toystore.service.AccountService.AuthenticatedAccount;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
-import java.time.Instant;
 import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
@@ -76,21 +75,23 @@ public class AccountResource {
 	public AccountAuthenticateReponseHolder authenticate(@NonNull @RequestBody AccountAuthenticateRequest request) {
 		requireNonNull(request);
 
-		// Authenticate the email/password, and pull the account information from the JWT assertion
-		AccessToken accessToken = getAccountService().authenticateAccount(request);
-		Account account = getAccountService().findAccountById(accessToken.accountId()).get();
-
-		// Return both account data and a JWT that authenticates it to the client
-		return new AccountAuthenticateReponseHolder(accessToken, getAccountResponseFactory().create(account));
+		AuthenticatedAccount authentication = getAccountService().authenticateAccount(request);
+		return new AccountAuthenticateReponseHolder(authentication.accessToken(),
+				getAccountResponseFactory().create(authentication.account()));
 	}
 
 	public record AccountAuthenticateReponseHolder(
-			@NonNull AccessToken authenticationToken,
+			@NonNull String authenticationToken,
 			@NonNull AccountResponse account
 	) {
 		public AccountAuthenticateReponseHolder {
 			requireNonNull(authenticationToken);
 			requireNonNull(account);
+		}
+
+		@Override
+		public String toString() {
+			return "AccountAuthenticateReponseHolder[authenticationToken=[REDACTED], accountId=" + account.getAccountId() + "]";
 		}
 	}
 
@@ -100,7 +101,7 @@ public class AccountResource {
 	public SseAccessTokenResponseHolder acquireSseAccessToken() {
 		CurrentContext currentContext = getCurrentContext();
 		Account account = currentContext.getAccount().get();
-		AccessToken sseAccessToken = getAccountService().issueAccessToken(
+		String sseAccessToken = getAccountService().issueAccessToken(
 				account,
 				getConfiguration().getSseAccessTokenExpiration(),
 				Audience.SSE,
@@ -111,10 +112,15 @@ public class AccountResource {
 	}
 
 	public record SseAccessTokenResponseHolder(
-			@NonNull AccessToken accessToken
+			@NonNull String accessToken
 	) {
 		public SseAccessTokenResponseHolder {
 			requireNonNull(accessToken);
+		}
+
+		@Override
+		public String toString() {
+			return "SseAccessTokenResponseHolder[accessToken=[REDACTED]]";
 		}
 	}
 
@@ -125,7 +131,7 @@ public class AccountResource {
 		CurrentContext currentContext = getCurrentContext();
 		Account account = currentContext.getAccount().get();
 
-		AccessToken mcpAccessToken = getAccountService().issueAccessToken(
+		String mcpAccessToken = getAccountService().issueAccessToken(
 				account,
 				getConfiguration().getMcpAccessTokenExpiration(),
 				Audience.MCP,
@@ -136,10 +142,15 @@ public class AccountResource {
 	}
 
 	public record McpAccessTokenResponseHolder(
-			@NonNull AccessToken accessToken
+			@NonNull String accessToken
 	) {
 		public McpAccessTokenResponseHolder {
 			requireNonNull(accessToken);
+		}
+
+		@Override
+		public String toString() {
+			return "McpAccessTokenResponseHolder[accessToken=[REDACTED]]";
 		}
 	}
 

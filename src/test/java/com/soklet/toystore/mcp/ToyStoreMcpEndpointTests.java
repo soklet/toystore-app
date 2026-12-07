@@ -31,6 +31,8 @@ import com.soklet.McpStreamTerminationReason;
 import com.soklet.Request;
 import com.soklet.Simulator;
 import com.soklet.SokletSimulator;
+import com.revetsec.oauth.BearerToken;
+import com.revetsec.oauth.VerifiedAccessToken;
 import com.soklet.toystore.App;
 import com.soklet.toystore.Configuration;
 import com.soklet.toystore.CurrentContext;
@@ -39,10 +41,9 @@ import com.soklet.toystore.model.api.request.ToyCreateRequest;
 import com.soklet.toystore.model.api.response.ToyResponse;
 import com.soklet.toystore.model.api.response.ToyResponse.ToyResponseHolder;
 import com.soklet.toystore.model.api.response.ToyResponse.ToysResponseHolder;
-import com.soklet.toystore.model.auth.AccessToken;
-import com.soklet.toystore.model.auth.AccessToken.AccessTokenResult;
-import com.soklet.toystore.model.auth.AccessToken.Audience;
-import com.soklet.toystore.model.auth.AccessToken.Scope;
+import com.soklet.toystore.model.auth.AccessTokens;
+import com.soklet.toystore.model.auth.AccessTokens.Audience;
+import com.soklet.toystore.model.auth.AccessTokens.Scope;
 import com.soklet.toystore.resource.AccountResource.McpAccessTokenResponseHolder;
 import com.soklet.toystore.service.AccountService;
 import org.jspecify.annotations.NonNull;
@@ -69,7 +70,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static com.soklet.toystore.TestMarshaledResponses.responseBodyAsString;
 import static java.util.Objects.requireNonNull;
@@ -87,11 +87,113 @@ public class ToyStoreMcpEndpointTests {
 	private static final String SKILL_REFERENCE_URI =
 			"skill://toystore/v1/en-US/toy-catalog-guide/references/catalog-fields.md";
 	private static final String APP_URI = "ui://toystore/catalog-v1";
+	private static final String MISSING_TOY_URI = "toystore://TOYS/00000000-0000-0000-0000-0000000000AB";
 	private static final String APP_MIME_TYPE = "text/html;profile=mcp-app";
+	private static final String MCP_CHALLENGE_PARAMETERS = "scope=\"mcp:read\", "
+			+ "resource_metadata=\"http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp\"";
 	private static final String APPS_AND_SKILLS = """
 			{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]},
 			"io.modelcontextprotocol/skills":{}}}
 			""";
+
+	@Test
+	public void testNovemberSessionsNegotiateCatalogAppAndProtectToyResources() {
+		App app = new App(new Configuration("local"));
+		Gson gson = app.getInjector().getInstance(Gson.class);
+		SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
+			String apiToken = apiToken(app, "admin@soklet.com", "administrator-password");
+			var toy = createToy(simulator, gson, apiToken, "November Rocket", BigDecimal.TEN, Currency.getInstance("USD")).toy();
+			String owner = mcpToken(simulator, gson, app, apiToken);
+			String customer = mcpToken(simulator, gson, app, apiToken(app, "customer@soklet.com", "customer-password"));
+			String toyUri = "toystore://toys/" + toy.getToyId();
+
+			for (boolean apps : List.of(true, false)) {
+				String capabilities = apps
+						? "{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"" + APP_MIME_TYPE + "\"]}}}" : "{}";
+				String init = novemberMessage("initialize", """
+						{"protocolVersion":"2025-11-25","capabilities":%s,"clientInfo":{"name":"toy-store-test","version":"1"}}
+						""".formatted(capabilities));
+				var started = novemberRequest(simulator, app, owner, HttpMethod.POST, null, init);
+				Assertions.assertEquals("2025-11-25", successfulResult(started).get("protocolVersion").getAsString());
+				String session = started.getHeaders().get("Mcp-Session-Id").getFirst();
+				Assertions.assertEquals(202, novemberRequest(simulator, app, owner, HttpMethod.POST, session,
+						"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").getStatusCode());
+				var tools = jsonBody(novemberRequest(simulator, app, owner, HttpMethod.POST, session, novemberMessage("tools/list", "{}")));
+				JsonObject catalogTool = tool(tools, "show_toy_catalog");
+				if (apps) {
+					Assertions.assertEquals(APP_URI, catalogTool.getAsJsonObject("_meta").getAsJsonObject("ui").get("resourceUri").getAsString());
+					var view = successfulResult(novemberRequest(simulator, app, owner, HttpMethod.POST, session,
+							novemberMessage("resources/read", "{\"uri\":\"" + APP_URI + "\"}"))).getAsJsonArray("contents").get(0).getAsJsonObject();
+					Assertions.assertEquals(APP_MIME_TYPE, view.get("mimeType").getAsString());
+				} else {
+					Assertions.assertFalse(catalogTool.has("_meta") && catalogTool.getAsJsonObject("_meta").has("ui"));
+				}
+				var page = successfulResult(novemberRequest(simulator, app, owner, HttpMethod.POST, session,
+						novemberMessage("resources/list", "{}")));
+				Assertions.assertFalse(page.has("nextCursor"));
+				for (String cursor : List.of("", "unknown-page")) {
+					var response = novemberRequest(simulator, app, owner, HttpMethod.POST, session,
+							novemberMessage("resources/list", "{\"cursor\":\"%s\"}".formatted(cursor)));
+					Assertions.assertEquals(-32602, jsonBody(response).getAsJsonObject("error").get("code").getAsInt());
+				}
+				var listed = page.getAsJsonArray("resources");
+				Assertions.assertEquals(apps, listed.asList().stream().anyMatch(entry ->
+						APP_URI.equals(entry.getAsJsonObject().get("uri").getAsString())));
+				for (String toolName : List.of("show_toy_catalog", "list_toys")) {
+					var result = successfulResult(novemberRequest(simulator, app, owner, HttpMethod.POST, session, novemberMessage("tools/call",
+							"{\"name\":\"" + toolName + "\",\"arguments\":{\"query\":\"November\"}}")));
+					Assertions.assertEquals("November Rocket", result.getAsJsonObject("structuredContent").getAsJsonArray("toys")
+							.get(0).getAsJsonObject().get("name").getAsString());
+					if (toolName.equals("show_toy_catalog"))
+						Assertions.assertTrue(result.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("November Rocket"));
+				}
+				var templates = successfulResult(novemberRequest(simulator, app, owner, HttpMethod.POST, session,
+						novemberMessage("resources/templates/list", "{}"))).getAsJsonArray("resourceTemplates");
+				Assertions.assertEquals("toystore://toys/{toyId}", templates.get(0).getAsJsonObject().get("uriTemplate").getAsString());
+				String read = novemberMessage("resources/read", "{\"uri\":\"" + toyUri + "\"}");
+				var contents = successfulResult(novemberRequest(simulator, app, owner, HttpMethod.POST, session, read))
+						.getAsJsonArray("contents").get(0).getAsJsonObject();
+				Assertions.assertEquals(toyUri, contents.get("uri").getAsString());
+				Assertions.assertEquals(toy.getToyId(), gson.fromJson(contents.get("text").getAsString(), ToyResponseHolder.class).toy().getToyId());
+				var missing = novemberRequest(simulator, app, owner, HttpMethod.POST, session,
+						novemberMessage("resources/read", "{\"uri\":\"" + MISSING_TOY_URI + "\"}"));
+				Assertions.assertEquals(200, missing.getStatusCode());
+				assertMissingToy(missing, -32002);
+				Assertions.assertEquals(401, novemberRequest(simulator, app, null, HttpMethod.POST, session, read).getStatusCode());
+				Assertions.assertEquals(404, novemberRequest(simulator, app, customer, HttpMethod.POST, session, read).getStatusCode());
+				Assertions.assertEquals(404, novemberRequest(simulator, app, customer, HttpMethod.DELETE, session, "").getStatusCode());
+				Assertions.assertEquals(204, novemberRequest(simulator, app, owner, HttpMethod.DELETE, session, "").getStatusCode());
+				Assertions.assertEquals(404, novemberRequest(simulator, app, owner, HttpMethod.POST, session, read).getStatusCode());
+			}
+		});
+	}
+
+	private static String novemberMessage(String method, String params) {
+		return "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":" + params + "}";
+	}
+
+	private static McpSimulationResponse novemberRequest(Simulator simulator, App app, @Nullable String token,
+			HttpMethod httpMethod, @Nullable String session, String body) {
+		Map<String, List<String>> headers = new LinkedHashMap<>();
+		headers.put("Host", List.of("127.0.0.1:" + app.getConfiguration().getMcpServerPort()));
+		headers.put("Accept", List.of("application/json, text/event-stream"));
+		headers.put("Content-Type", List.of("application/json"));
+		if (token != null) headers.put("Authorization", List.of("Bearer " + token));
+		if (session != null) {
+			headers.put("Mcp-Session-Id", List.of(session));
+			headers.put("MCP-Protocol-Version", List.of("2025-11-25"));
+		}
+		Request request = Request.withPath(httpMethod, "/mcp").headers(headers)
+				.body(body.getBytes(StandardCharsets.UTF_8)).build();
+		try (var exchange = simulator.startMcpRequest(request)) {
+			var response = exchange.awaitResponse(MCP_WAIT).orElseThrow();
+			Assertions.assertEquals(McpStreamTerminationReason.COMPLETED, exchange.awaitCompletion(MCP_WAIT).orElseThrow().getReason());
+			return response;
+		} catch (InterruptedException exception) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(exception);
+		}
+	}
 
 	@Test
 	public void testCatalogAppLocaleUsesAccountLanguageForOpeningAndRefresh() {
@@ -174,9 +276,8 @@ public class ToyStoreMcpEndpointTests {
 						.bind("locale", Locale.forLanguageTag(language[0]))
 						.execute();
 				Instant issuedAt = Instant.now();
-				String token = new AccessToken(accountId, issuedAt, issuedAt.plusSeconds(300),
-						Audience.MCP, Set.of(Scope.MCP_READ))
-						.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+				String token = app.getInjector().getInstance(AccessTokens.class).issue(accountId, issuedAt, issuedAt.plusSeconds(300),
+						Audience.MCP, Set.of(Scope.MCP_READ));
 				for (String tool : new String[]{"list_toys", "show_toy_catalog"}) {
 					JsonObject result = successfulResult(appRequest(simulator, app, token,
 							"tools/call", tool, "pt-BR", ",\"name\":\"" + tool + "\",\"arguments\":{}", true));
@@ -390,9 +491,8 @@ public class ToyStoreMcpEndpointTests {
 				.bind("locale", Locale.forLanguageTag("de-AT"))
 				.execute();
 		Instant issuedAt = Instant.now();
-		String token = new AccessToken(accountId, issuedAt, issuedAt.plusSeconds(300),
-				Audience.MCP, Set.of(Scope.MCP_READ))
-				.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+		String token = app.getInjector().getInstance(AccessTokens.class).issue(accountId, issuedAt, issuedAt.plusSeconds(300),
+				Audience.MCP, Set.of(Scope.MCP_READ));
 
 		SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
 			// Reuse the exact token while changing only this isolated account.
@@ -615,6 +715,12 @@ public class ToyStoreMcpEndpointTests {
 					app.getConfiguration().getMcpServerPort(),
 					employeeMcpToken, "resources/list", null, "de-DE", ""))
 					.getAsJsonObject("result");
+			Assertions.assertFalse(resourcesResult.has("nextCursor"));
+			for (String cursor : List.of("", "unknown-page")) {
+				var response = mcpRequest(simulator, app.getConfiguration().getMcpServerPort(),
+						employeeMcpToken, "resources/list", null, "de-DE", ",\"cursor\":\"%s\"".formatted(cursor));
+				Assertions.assertEquals(-32602, jsonBody(response).getAsJsonObject("error").get("code").getAsInt());
+			}
 			JsonObject listedResource = resourcesResult
 					.getAsJsonArray("resources").get(0).getAsJsonObject();
 			Assertions.assertEquals(1, resourcesResult.getAsJsonArray("resources").size(),
@@ -646,7 +752,19 @@ public class ToyStoreMcpEndpointTests {
 					resource.toy().getToyId());
 			Assertions.assertEquals(created.toy().getName(),
 					resource.toy().getName());
+
+			var missing = mcpRequest(simulator, app.getConfiguration().getMcpServerPort(),
+					employeeMcpToken, "resources/read", MISSING_TOY_URI, "de-DE",
+					",\"uri\":\"" + MISSING_TOY_URI + "\"");
+			Assertions.assertEquals(400, missing.getStatusCode());
+			assertMissingToy(missing, -32602);
 		});
+	}
+
+	private void assertMissingToy(McpSimulationResponse response, int expectedCode) {
+		JsonObject error = jsonBody(response).getAsJsonObject("error");
+		Assertions.assertEquals(expectedCode, error.get("code").getAsInt());
+		Assertions.assertEquals(MISSING_TOY_URI, error.getAsJsonObject("data").get("uri").getAsString());
 	}
 
 	@Test
@@ -664,7 +782,7 @@ public class ToyStoreMcpEndpointTests {
 			Assertions.assertEquals(401, response.getStatusCode());
 			Assertions.assertEquals("Sorry, we could not authenticate you.",
 					stringValue(error, "message"));
-			assertHeader(response, "WWW-Authenticate", "Bearer");
+			assertHeader(response, "WWW-Authenticate", "Bearer " + MCP_CHALLENGE_PARAMETERS);
 		});
 	}
 
@@ -844,13 +962,9 @@ public class ToyStoreMcpEndpointTests {
 			@NonNull String password) {
 		AccountService accountService =
 				app.getInjector().getInstance(AccountService.class);
-		AtomicReference<AccessToken> holder = new AtomicReference<>();
-		CurrentContext.with(Locale.US, ZoneId.of("America/New_York"))
-				.build()
-				.run(() -> holder.set(accountService.authenticateAccount(
-						new AccountAuthenticateRequest(emailAddress, password))));
-		return holder.get().toStringRepresentation(
-				app.getConfiguration().getKeyPair().getPrivate());
+		return CurrentContext.with(Locale.US, ZoneId.of("America/New_York")).build().run(() ->
+				accountService.authenticateAccount(new AccountAuthenticateRequest(emailAddress, password))
+						.accessToken());
 	}
 
 	@NonNull
@@ -867,44 +981,36 @@ public class ToyStoreMcpEndpointTests {
 
 		McpAccessTokenResponseHolder holder = gson.fromJson(
 				responseBodyAsString(response), McpAccessTokenResponseHolder.class);
-		Assertions.assertEquals(Audience.MCP, holder.accessToken().audience());
-		Assertions.assertTrue(holder.accessToken().scopes()
-				.contains(Scope.MCP_READ));
-		return holder.accessToken().toStringRepresentation(
-				app.getConfiguration().getKeyPair().getPrivate());
+		VerifiedAccessToken token = verifiedMcpToken(app, holder.accessToken());
+		Assertions.assertEquals(Set.of("mcp:read"), token.getScopes());
+		return holder.accessToken();
 	}
 
 	@NonNull
 	private String tokenWithClaims(@NonNull App app,
 			@NonNull String sourceToken, @NonNull Audience audience,
 			@NonNull Set<@NonNull Scope> scopes) {
-		AccessToken source = verifiedToken(app, sourceToken);
-		return new AccessToken(source.accountId(), source.issuedAt(),
-				source.expiresAt(), audience, scopes)
-				.toStringRepresentation(
-						app.getConfiguration().getKeyPair().getPrivate());
+		VerifiedAccessToken source = verifiedMcpToken(app, sourceToken);
+		Instant issuedAt = Instant.now();
+		return app.getInjector().getInstance(AccessTokens.class).issue(
+				UUID.fromString(source.getSubject().orElseThrow()), issuedAt,
+				source.getExpiresAt().orElseThrow(), audience, scopes);
 	}
 
 	@NonNull
 	private String expiredToken(@NonNull App app,
 			@NonNull String sourceToken) {
-		AccessToken source = verifiedToken(app, sourceToken);
-		return new AccessToken(source.accountId(), Instant.EPOCH,
-				Instant.EPOCH.plusSeconds(1), Audience.MCP,
-				Set.of(Scope.MCP_READ))
-				.toStringRepresentation(
-						app.getConfiguration().getKeyPair().getPrivate());
+		VerifiedAccessToken source = verifiedMcpToken(app, sourceToken);
+		return app.getInjector().getInstance(AccessTokens.class).issue(
+				UUID.fromString(source.getSubject().orElseThrow()), Instant.EPOCH,
+				Instant.EPOCH.plusSeconds(1), Audience.MCP, Set.of(Scope.MCP_READ));
 	}
 
 	@NonNull
-	private AccessToken verifiedToken(@NonNull App app,
-			@NonNull String sourceToken) {
-		AccessTokenResult result = AccessToken.fromStringRepresentation(
-				sourceToken, app.getConfiguration().getKeyPair().getPublic());
-		if (result instanceof AccessTokenResult.Succeeded succeeded)
-			return succeeded.accessToken();
-		throw new AssertionError("Source access token could not be parsed: "
-				+ result);
+	private VerifiedAccessToken verifiedMcpToken(@NonNull App app, @NonNull String sourceToken) {
+		return app.getInjector().getInstance(AccessTokens.class)
+				.validate(BearerToken.fromAuthorizationHeaderValuesResult(List.of("Bearer " + sourceToken)), Audience.MCP)
+				.orElseThrow();
 	}
 
 	private void assertToolsListAccepted(@NonNull Simulator simulator,
@@ -944,7 +1050,7 @@ public class ToyStoreMcpEndpointTests {
 				failureMessage);
 		Assertions.assertEquals("Sorry, we could not authenticate you.",
 				stringValue(error, "message"), failureMessage);
-		assertHeader(response, "WWW-Authenticate", "Bearer");
+		assertHeader(response, "WWW-Authenticate", "Bearer " + MCP_CHALLENGE_PARAMETERS);
 	}
 
 	private void assertInsufficientScopeRejected(@NonNull Simulator simulator,
@@ -967,7 +1073,7 @@ public class ToyStoreMcpEndpointTests {
 				"Sorry, you are not authorized to perform this action.",
 				stringValue(error, "message"), failureMessage);
 		assertHeader(response, "WWW-Authenticate",
-				"Bearer error=\"insufficient_scope\", scope=\"mcp:read\"");
+				"Bearer error=\"insufficient_scope\", " + MCP_CHALLENGE_PARAMETERS);
 	}
 
 	@NonNull

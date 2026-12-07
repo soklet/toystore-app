@@ -154,16 +154,13 @@ public class ToyResource {
 		requireNonNull(toyId);
 		requireNonNull(request);
 
-		Toy toy = getToyService().findToyById(toyId).orElse(null);
-
-		if (toy == null)
+		if (getToyService().findToyById(toyId).isEmpty())
 			throw new NotFoundException();
 
 		// Apply the path parameter to the record
 		request = request.withToyId(toyId);
 
-		getToyService().updateToy(request);
-		Toy updatedToy = getToyService().findToyById(toyId).get();
+		Toy updatedToy = getToyService().updateToy(request).orElseThrow(NotFoundException::new);
 
 		return new ToyResponseHolder(getToyResponseFactory().create(updatedToy));
 	}

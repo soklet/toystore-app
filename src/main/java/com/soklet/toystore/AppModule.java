@@ -32,10 +32,22 @@ import com.lokalized.LocaleMatcher;
 import com.lokalized.LocalizedStringLoader;
 import com.lokalized.Strings;
 import com.pyranid.Database;
+import com.pyranid.DatabaseType;
 import com.pyranid.InstanceProvider;
 import com.pyranid.StatementContext;
 import com.pyranid.StatementLog;
 import com.pyranid.StatementLogger;
+import com.pyranid.TransactionOutcome;
+import com.pyranid.TransactionResult;
+import com.revetsec.oauth.BearerChallenge;
+import com.revetsec.oauth.BearerError;
+import com.revetsec.oauth.BearerToken;
+import com.revetsec.oauth.BearerTokenResult;
+import com.revetsec.password.Argon2idParameters;
+import com.revetsec.password.PasswordHasher;
+import com.revetsec.password.PasswordWorkGate;
+import com.revetsec.oauth.server.OAuthServerException;
+import com.revetsec.soklet.SokletBearer;
 import com.soklet.CorsAuthorizer;
 import com.soklet.HttpMethod;
 import com.soklet.LifecycleObserver;
@@ -56,6 +68,8 @@ import com.soklet.McpOperationType;
 import com.soklet.McpOperationResult;
 import com.soklet.McpAdmissionRejection;
 import com.soklet.McpServer;
+import com.soklet.McpSessionConfig;
+import com.soklet.McpSessionTransportAdmissionDecision;
 import com.soklet.McpSubscriptionAuthorizer;
 import com.soklet.McpTextContent;
 import com.soklet.McpToolOutput;
@@ -92,17 +106,15 @@ import com.soklet.toystore.model.api.response.AccountResponse.AccountResponseFac
 import com.soklet.toystore.model.api.response.ErrorResponse;
 import com.soklet.toystore.model.api.response.PurchaseResponse.PurchaseResponseFactory;
 import com.soklet.toystore.model.api.response.ToyResponse.ToyResponseFactory;
-import com.soklet.toystore.model.auth.AccessToken;
-import com.soklet.toystore.model.auth.AccessToken.AccessTokenResult;
-import com.soklet.toystore.model.auth.AccessToken.Audience;
-import com.soklet.toystore.model.auth.AccessToken.Scope;
+import com.soklet.toystore.model.auth.AccessTokens.Audience;
+import com.soklet.toystore.model.auth.AccessTokens.Scope;
+import com.soklet.toystore.oauth.ToyStoreOAuthIssuer;
 import com.soklet.toystore.model.db.Account;
 import com.soklet.toystore.model.db.Role.RoleId;
 import com.soklet.toystore.service.AccountService;
 import com.soklet.toystore.service.AccountService.AccessTokenEvaluation;
 import com.soklet.toystore.util.CreditCardProcessor;
 import com.soklet.toystore.util.ErrorReporter;
-import com.soklet.toystore.util.PasswordManager;
 import com.soklet.toystore.util.SecretsManager;
 import com.soklet.toystore.util.SensitiveValueRedactor;
 import org.hsqldb.jdbc.JDBCDataSource;
@@ -133,8 +145,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -190,6 +204,7 @@ public class AppModule extends AbstractModule {
 				.host(configuration.getMcpServerHost())
 				.allowedHosts(configuration.getMcpServerAllowedHosts())
 				.endpointRegistry(components.mcpEndpointRegistry())
+				.sessionConfig(components.mcpSessionConfig())
 				.admissionController(components.mcpAdmissionController());
 		configureMcpServerBuilder(mcpServerBuilder, strings);
 		McpServer mcpServer = mcpServerBuilder.build();
@@ -230,6 +245,7 @@ public class AppModule extends AbstractModule {
 					mcpServerBuilder
 							.port(configuration.getMcpServerPort())
 							.endpointRegistry(components.mcpEndpointRegistry())
+							.sessionConfig(components.mcpSessionConfig())
 							.admissionController(
 									components.mcpAdmissionController());
 					configureMcpServerBuilder(mcpServerBuilder, strings);
@@ -264,43 +280,17 @@ public class AppModule extends AbstractModule {
 				ToyStoreMcpEndpoint.class)
 				.withSkillGroups(ToyStoreMcpEndpoint.class,
 						List.of(ToyStoreMcpSkills.catalogGuideGroup()));
-		McpAdmissionController mcpAdmissionController = context -> {
-			AccessTokenEvaluation evaluation = accountService.evaluateAccessToken(
-							resolveBearerToken(context.getRequest()),
-							Audience.MCP,
-							Set.of(Scope.MCP_READ));
-
-			return switch (evaluation) {
-				case AccessTokenEvaluation.AuthenticationFailed ignored ->
-						McpAdmissionDecision.rejected(
-								McpAdmissionRejection.withStatusCodeAndError(
-										401,
-										McpJsonRpcError.fromApplication(-31901,
-												"Sorry, we could not authenticate you."))
-								.addHeader("WWW-Authenticate", "Bearer")
-								.build());
-				case AccessTokenEvaluation.InsufficientScope insufficient ->
-						McpAdmissionDecision.rejected(
-								McpAdmissionRejection.withStatusCodeAndError(
-										403,
-										McpJsonRpcError.fromApplication(-31903,
-												"Sorry, you are not authorized to perform this action."))
-								.addHeader("WWW-Authenticate",
-										insufficientScopeChallenge(
-												insufficient.requiredScopes()))
-								.build());
-				case AccessTokenEvaluation.Authenticated authenticated -> {
-					Account account = authenticated.account();
-					String partitionKey = "account:" + account.accountId();
-					yield McpAdmissionDecision.accepted(
-							McpAdmissionIdentity.withRateLimitPartitionKey(
-									partitionKey)
-									.authorizationPartitionKey(partitionKey)
-									.principal(account)
-									.build());
-				}
-			};
-		};
+		ToyStoreOAuthIssuer oauthIssuer = injector.getInstance(ToyStoreOAuthIssuer.class);
+		McpAdmissionController mcpAdmissionController = context -> admitMcpRequest(
+				accountService, oauthIssuer, context.getRequest(), (identity, expiresAt) -> McpAdmissionDecision.accepted(identity),
+				McpAdmissionDecision::rejected);
+		McpSessionConfig mcpSessionConfig = McpSessionConfig.withOwnerKeyResolver(identity ->
+				identity.getAuthorizationPartitionKey().orElseThrow())
+				.transportAdmissionController((context, features) -> admitMcpRequest(
+						accountService, oauthIssuer, context.getRequest(),
+						(identity, expiresAt) -> McpSessionTransportAdmissionDecision.accepted(identity, expiresAt, Set.of()),
+						McpSessionTransportAdmissionDecision::rejected))
+				.build();
 		LifecycleObserver lifecycleObserver = new LifecycleObserver() {
 					@NonNull
 					private final Logger logger = LoggerFactory.getLogger("com.soklet.toystore.LifecycleObserver");
@@ -437,47 +427,37 @@ public class AppModule extends AbstractModule {
 						requireNonNull(responseGenerator);
 						requireNonNull(responseWriter);
 
-						// We'll pull an account to tie to our "current context" if the request has a valid access token
+						AuthorizationRequired authorizationRequired = resourceMethod == null ? null
+								: resourceMethod.getMethod().getAnnotation(AuthorizationRequired.class);
+
+						// A browser EventSource uses a dedicated, short-lived query credential.
+						// Only the SSE handshake accepts it. HTTP and MCP parse Authorization fields.
 						Account account;
-
 						if (resourceMethod != null && resourceMethod.isSseEventSource()) {
-							// Is this an SSE resource method? If so, auth comes from a query parameter (SSE spec does not permit headers)...
-							String sseAccessTokenAsString = request.getQueryParameter("sse-access-token").orElse(null);
-
-							account = resolveAccountFromAccessToken(
-									sseAccessTokenAsString,
-									Audience.SSE,
-									Set.of(Scope.SSE_HANDSHAKE)
-							).orElse(null);
+							List<String> tokens = request.getQueryParameters().getOrDefault("sse-access-token", List.of());
+							BearerTokenResult credential = BearerToken.fromAuthorizationHeaderValuesResult(
+									tokens.stream().map(token -> "Bearer " + token).toList());
+							account = accountService.findAccountByAccessToken(
+									credential, Audience.SSE, Set.of(Scope.SSE_HANDSHAKE)).orElse(null);
 						} else {
-							// Try to pull authentication token from request headers...
-							String accessTokenAsString = resolveAccessTokenFromAuthorization(request);
-
-							// ...and if it exists, see if we can pull an account from it.
-							Set<Scope> requiredScopes = resolveRequiredApiScopes(request);
-
-							account = resolveAccountFromAccessToken(
-									accessTokenAsString,
-									Audience.API,
-									requiredScopes
-							).orElse(null);
+							AccessTokenEvaluation evaluation = accountService.evaluateAccessToken(
+									SokletBearer.bearerTokenResultFor(request), Audience.API,
+									resolveRequiredApiScopes(request));
+							if (authorizationRequired != null && evaluation instanceof AccessTokenEvaluation.InsufficientScope insufficient)
+								throw new InsufficientApiScopeException(insufficient.requiredScopes());
+							account = evaluation instanceof AccessTokenEvaluation.Authenticated authenticated
+									? authenticated.account() : null;
 						}
 
-						if (resourceMethod != null) {
-							// Next, see if the resource method has an @AuthorizationRequired annotation, and respect it if so (401 or 403 as appropriate)
-							AuthorizationRequired authorizationRequired = resourceMethod.getMethod().getAnnotation(AuthorizationRequired.class);
+						if (authorizationRequired != null) {
+							if (account == null)
+								throw new AuthenticationException();
 
-							if (authorizationRequired != null) {
-								// Ensure an account was found for the authentication token
-								if (account == null)
-									throw new AuthenticationException();
+							Set<RoleId> requiredRoleIds = authorizationRequired.value() == null
+									? Set.of() : Arrays.stream(authorizationRequired.value()).collect(Collectors.toSet());
 
-								Set<RoleId> requiredRoleIds = authorizationRequired.value() == null
-										? Set.of() : Arrays.stream(authorizationRequired.value()).collect(Collectors.toSet());
-
-								if (requiredRoleIds.size() > 0 && !requiredRoleIds.contains(account.roleId()))
-									throw new AuthorizationException();
-							}
+							if (requiredRoleIds.size() > 0 && !requiredRoleIds.contains(account.roleId()))
+								throw new AuthorizationException();
 						}
 
 						// Finalize localization: if we have an account, use its settings to override request data
@@ -490,32 +470,27 @@ public class AppModule extends AbstractModule {
 								.build();
 
 						currentContext.run(() -> {
-							// Wrap the resource method execution (not including the writing of bytes over the wire) in a database transaction.
-							// The generator returns error responses instead of propagating handler failures.
-							// Our throwable handler marks the current transaction rollback-only.
-							MarshaledResponse marshaledResponse = database.transaction(() ->
-									Optional.of(responseGenerator.apply(request))
-							).get();
+							// Soklet generates a response inside the transaction. Its throwable
+							// handler marks the transaction rollback-only when it handles an error.
+							TransactionOutcome<MarshaledResponse> outcome = database.transactionWithOutcome(
+									() -> Optional.of(responseGenerator.apply(request)));
 
-							responseWriter.accept(marshaledResponse);
+							outcome.getFailure().ifPresent(failure -> {
+								if (outcome.getResult() != TransactionResult.COMMITTED)
+									throw failure;
+
+								// A cleanup or post-commit failure cannot undo the committed write.
+								errorReporter.reportError(format("Transaction committed with a completion failure (request ID %s)",
+										request.getId()), failure);
+							});
+
+							MarshaledResponse response = outcome.getAttemptedValue().orElseThrow();
+							if (outcome.getResult() != TransactionResult.COMMITTED
+									&& (outcome.getResult() != TransactionResult.ROLLED_BACK || response.getStatusCode() < 400))
+								throw new IllegalStateException("Transaction did not commit: " + outcome.getResult());
+
+							responseWriter.accept(response);
 						});
-					}
-
-					@NonNull
-					private Optional<Account> resolveAccountFromAccessToken(@Nullable String accessTokenAsString,
-																																	@NonNull Audience expectedAudience,
-																																	@NonNull Set<Scope> requiredScopes) {
-						requireNonNull(expectedAudience);
-						requireNonNull(requiredScopes);
-
-						return accountService.findAccountByAccessToken(accessTokenAsString, expectedAudience, requiredScopes);
-					}
-
-					@Nullable
-					private String resolveAccessTokenFromAuthorization(@NonNull Request request) {
-						requireNonNull(request);
-						return resolveBearerToken(
-								request.getHeader("Authorization").orElse(null));
 					}
 
 					@NonNull
@@ -628,7 +603,8 @@ public class AppModule extends AbstractModule {
 							byte[] body = bodyObject == null ? null : gson.toJson(bodyObject).getBytes(StandardCharsets.UTF_8);
 
 							// Ensure content type header is set
-							Map<String, List<String>> headers = new HashMap<>(response.getHeaders());
+							Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+							headers.putAll(response.getHeaders());
 							headers.put("Content-Type", List.of("application/json;charset=UTF-8"));
 
 							MarshaledResponse.Builder builder = MarshaledResponse.withStatusCode(response.getStatusCode())
@@ -660,6 +636,7 @@ public class AppModule extends AbstractModule {
 
 							// Collect error information for display to client
 							int statusCode;
+							Map<String, List<String>> headers = new HashMap<>();
 							List<String> generalErrors = new ArrayList<>();
 							Map<String, List<String>> fieldErrors = new LinkedHashMap<>();
 							Map<String, Object> metadata = new LinkedHashMap<>();
@@ -690,11 +667,15 @@ public class AppModule extends AbstractModule {
 								case AuthenticationException ignored -> {
 									statusCode = 401;
 									generalErrors.add(strings.get("You must be authenticated to perform this action."));
+									if (resourceMethod != null && !resourceMethod.isSseEventSource())
+										headers.put("WWW-Authenticate", List.of("Bearer"));
 								}
 
-								case AuthorizationException ignored -> {
+								case AuthorizationException failure -> {
 									statusCode = 403;
 									generalErrors.add(strings.get("You are not authorized to perform this action."));
+									if (failure instanceof InsufficientApiScopeException insufficient)
+										headers.put("WWW-Authenticate", List.of(insufficientScopeChallenge(insufficient.requiredScopes)));
 								}
 
 								case NotFoundException ignored -> {
@@ -742,7 +723,6 @@ public class AppModule extends AbstractModule {
 							// Use Gson to turn the error response into JSON
 							byte[] body = gson.toJson(errorResponse).getBytes(StandardCharsets.UTF_8);
 
-							Map<String, List<String>> headers = new HashMap<>();
 							headers.put("Content-Type", List.of("application/json;charset=UTF-8"));
 
 							return MarshaledResponse.withStatusCode(statusCode)
@@ -752,7 +732,7 @@ public class AppModule extends AbstractModule {
 						}).build();
 
 		return new ApplicationConfigComponents(mcpEndpointRegistry,
-				mcpAdmissionController,
+				mcpAdmissionController, mcpSessionConfig,
 				lifecycleObserver, requestInterceptor, requestBodyMarshaler,
 				responseMarshaler,
 				// Permit CORS for only the specified origins
@@ -760,6 +740,48 @@ public class AppModule extends AbstractModule {
 						configuration.getCorsWhitelistedOrigins()),
 				// Use Google Guice when Soklet needs to vend instances
 				injector::getInstance);
+	}
+
+	// JSON-RPC requests and session cleanup verify the same MCP bearer and account.
+	private static <T> @NonNull T admitMcpRequest(@NonNull AccountService accountService,
+			@NonNull ToyStoreOAuthIssuer oauthIssuer, @NonNull Request request,
+			@NonNull BiFunction<McpAdmissionIdentity, Instant, T> accept, @NonNull Function<McpAdmissionRejection, T> reject) {
+		BearerTokenResult credential = SokletBearer.bearerTokenResultFor(request);
+		AccessTokenEvaluation evaluation = accountService.evaluateAccessToken(credential, Audience.MCP, Set.of(Scope.MCP_READ));
+		if (evaluation instanceof AccessTokenEvaluation.AuthenticationFailed && credential instanceof BearerTokenResult.Present) {
+			try {
+				evaluation = oauthIssuer.evaluateAccessToken(request, credential);
+			} catch (OAuthServerException unavailable) {
+				return reject.apply(McpAdmissionRejection.withStatusCodeAndError(503,
+						McpJsonRpcError.fromApplication(-31900, "Token validation is temporarily unavailable.")).build());
+			}
+		}
+		return switch (evaluation) {
+			case AccessTokenEvaluation.AuthenticationFailed ignored -> reject.apply(
+					McpAdmissionRejection.withStatusCodeAndError(401,
+									McpJsonRpcError.fromApplication(-31901, "Sorry, we could not authenticate you."))
+								.addHeader("WWW-Authenticate", mcpChallenge(oauthIssuer, null)).build());
+			case AccessTokenEvaluation.InsufficientScope ignored -> reject.apply(
+					McpAdmissionRejection.withStatusCodeAndError(403,
+									McpJsonRpcError.fromApplication(-31903, "Sorry, you are not authorized to perform this action."))
+								.addHeader("WWW-Authenticate", mcpChallenge(oauthIssuer, BearerError.INSUFFICIENT_SCOPE)).build());
+			case AccessTokenEvaluation.Authenticated authenticated -> {
+				Account account = authenticated.account();
+				String partitionKey = "account:" + account.accountId();
+				yield accept.apply(McpAdmissionIdentity.withRateLimitPartitionKey(partitionKey)
+						.authorizationPartitionKey(partitionKey).principal(account).build(), authenticated.expiresAt());
+			}
+		};
+	}
+
+	private static String mcpChallenge(ToyStoreOAuthIssuer issuer, @Nullable BearerError error) {
+		BearerChallenge.Builder challenge = BearerChallenge.builder()
+				.resourceMetadata(issuer.resourceMetadataUri())
+				.allowInsecureLoopback(issuer.usesHttpLoopback())
+				.scopes(List.of(Scope.MCP_READ.getWireValue()));
+		if (error != null)
+			challenge.error(error);
+		return challenge.build().getHeaderValue();
 	}
 
 	private void configureMcpServerBuilder(
@@ -826,6 +848,7 @@ public class AppModule extends AbstractModule {
 	private record ApplicationConfigComponents(
 			@NonNull McpEndpointRegistry mcpEndpointRegistry,
 			@NonNull McpAdmissionController mcpAdmissionController,
+			@NonNull McpSessionConfig mcpSessionConfig,
 			@NonNull LifecycleObserver lifecycleObserver,
 			@NonNull RequestInterceptor requestInterceptor,
 			@NonNull RequestBodyMarshaler requestBodyMarshaler,
@@ -835,6 +858,7 @@ public class AppModule extends AbstractModule {
 		private ApplicationConfigComponents {
 			requireNonNull(mcpEndpointRegistry);
 			requireNonNull(mcpAdmissionController);
+			requireNonNull(mcpSessionConfig);
 			requireNonNull(lifecycleObserver);
 			requireNonNull(requestInterceptor);
 			requireNonNull(requestBodyMarshaler);
@@ -866,47 +890,21 @@ public class AppModule extends AbstractModule {
 				.build();
 	}
 
-	@Nullable
-	private String resolveBearerToken(@NonNull Request request) {
-		requireNonNull(request);
-		return resolveBearerToken(
-				request.getHeader("Authorization").orElse(null));
-	}
-
-	@Nullable
-	private static String resolveBearerToken(
-			@Nullable String authorization) {
-		if (authorization == null)
-			return null;
-
-		String trimmed = authorization.trim();
-		if (trimmed.length() < 8
-				|| !trimmed.regionMatches(true, 0, "Bearer", 0, 6))
-			return null;
-
-		int tokenStart = 6;
-		while (tokenStart < trimmed.length()
-				&& trimmed.charAt(tokenStart) == ' ')
-			tokenStart++;
-		if (tokenStart == 6 || tokenStart == trimmed.length())
-			return null;
-
-		String token = trimmed.substring(tokenStart);
-		return token.chars().anyMatch(Character::isWhitespace)
-				? null
-				: token;
-	}
-
 	@NonNull
-	private String insufficientScopeChallenge(
-			@NonNull Set<@NonNull Scope> requiredScopes) {
-		requireNonNull(requiredScopes);
-		String scope = requiredScopes.stream()
-				.map(Scope::getWireValue)
-				.sorted()
-				.collect(Collectors.joining(" "));
-		return "Bearer error=\"insufficient_scope\", scope=\"%s\""
-				.formatted(scope);
+	private static String insufficientScopeChallenge(@NonNull Set<@NonNull Scope> requiredScopes) {
+		return BearerChallenge.builder()
+				.error(BearerError.INSUFFICIENT_SCOPE)
+				.scopes(requiredScopes.stream().map(Scope::getWireValue).sorted().toList())
+				.build()
+				.getHeaderValue();
+	}
+
+	private static final class InsufficientApiScopeException extends AuthorizationException {
+		private final @NonNull Set<@NonNull Scope> requiredScopes;
+
+		private InsufficientApiScopeException(@NonNull Set<@NonNull Scope> requiredScopes) {
+			this.requiredScopes = Set.copyOf(requiredScopes);
+		}
 	}
 
 	// Explicitly provide this so it can be injected directly, e.g. to ToyService for broadcasting Server-Sent Events
@@ -943,7 +941,7 @@ public class AppModule extends AbstractModule {
 		dataSource.setPassword("");
 
 		// Use Pyranid to simplify JDBC operations
-		return Database.withDataSource(dataSource)
+		return Database.with(dataSource, DatabaseType.GENERIC)
 				// Use Google Guice when Pyranid needs to vend instances
 				.instanceProvider(new InstanceProvider() {
 					@Override
@@ -988,11 +986,10 @@ public class AppModule extends AbstractModule {
 	@NonNull
 	@Provides
 	@Singleton
-	public PasswordManager providePasswordManager() {
-		return PasswordManager.withHashAlgorithm("PBKDF2WithHmacSHA512")
-				.iterations(210_000)
-				.saltLength(64)
-				.keyLength(512)
+	public PasswordHasher providePasswordHasher() {
+		// This demo runs one App per JVM. Bound simultaneous work to 128 MiB.
+		return PasswordHasher.withArgon2id(Argon2idParameters.fromCosts(65_536, 3, 4))
+				.workGate(PasswordWorkGate.fromInMemoryLimits(2, 131_072))
 				.build();
 	}
 
@@ -1051,9 +1048,7 @@ public class AppModule extends AbstractModule {
 	@NonNull
 	@Provides
 	@Singleton
-	public Gson provideGson(@NonNull Configuration configuration) {
-		requireNonNull(configuration);
-
+	public Gson provideGson() {
 		GsonBuilder gsonBuilder = new GsonBuilder()
 				.setPrettyPrinting()
 				.disableHtmlEscaping()
@@ -1130,32 +1125,6 @@ public class AppModule extends AbstractModule {
 					@Nullable
 					public YearMonth read(@NonNull JsonReader jsonReader) throws IOException {
 						return YearMonth.parse(jsonReader.nextString());
-					}
-				})
-				// Convert our custom AccessToken to and from a JSON string
-				.registerTypeAdapter(AccessToken.class, new TypeAdapter<AccessToken>() {
-					@Override
-					public void write(@NonNull JsonWriter jsonWriter,
-														@NonNull AccessToken accountJwt) throws IOException {
-						jsonWriter.value(accountJwt.toStringRepresentation(configuration.getKeyPair().getPrivate()));
-					}
-
-					@Override
-					@Nullable
-					public AccessToken read(@NonNull JsonReader jsonReader) throws IOException {
-						AccessTokenResult result = AccessToken.fromStringRepresentation(jsonReader.nextString(), configuration.getKeyPair().getPublic());
-
-						switch (result) {
-							case AccessTokenResult.Succeeded(@NonNull AccessToken accountJwt) -> {
-								return accountJwt;
-							}
-							case AccessTokenResult.Expired(@NonNull AccessToken accountJwt, @NonNull Instant expiredAt) -> {
-								return accountJwt;
-							}
-							default -> {
-								return null;
-							}
-						}
 					}
 				});
 

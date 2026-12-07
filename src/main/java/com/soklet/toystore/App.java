@@ -21,11 +21,12 @@ import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.util.Modules;
 import com.pyranid.Database;
+import com.pyranid.Parameters;
 import com.soklet.SimulatorConfig;
 import com.soklet.Soklet;
 import com.soklet.SokletConfig;
 import com.soklet.toystore.model.db.Role.RoleId;
-import com.soklet.toystore.util.PasswordManager;
+import com.soklet.toystore.service.AccountService;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -123,7 +124,7 @@ public class App {
 	private void initializeDatabase() {
 		// Ask Guice for some instances
 		Database database = getInjector().getInstance(Database.class);
-		PasswordManager passwordManager = getInjector().getInstance(PasswordManager.class);
+		AccountService accountService = getInjector().getInstance(AccountService.class);
 
 		database.query("""
 				CREATE TABLE role (
@@ -179,7 +180,7 @@ public class App {
 				.bind("roleId", RoleId.ADMINISTRATOR)
 				.bind("name", "Example Administrator")
 				.bind("emailAddress", normalizeEmailAddress("admin@soklet.com"))
-				.bind("passwordHash", passwordManager.hashPassword("administrator-password"))
+				.bind("passwordHash", Parameters.secure(accountService.hashPassword("administrator-password")))
 				.bind("timeZone", ZoneId.of("America/New_York"))
 				.bind("locale", Locale.forLanguageTag("en-US"))
 				.execute();
@@ -200,7 +201,7 @@ public class App {
 				.bind("roleId", RoleId.EMPLOYEE)
 				.bind("name", "Example Employee")
 				.bind("emailAddress", normalizeEmailAddress("employee@soklet.com"))
-				.bind("passwordHash", passwordManager.hashPassword("employee-password"))
+				.bind("passwordHash", Parameters.secure(accountService.hashPassword("employee-password")))
 				.bind("timeZone", ZoneId.of("Europe/Berlin"))
 				.bind("locale", Locale.forLanguageTag("de-DE"))
 				.execute();
@@ -220,7 +221,7 @@ public class App {
 				.bind("roleId", RoleId.CUSTOMER)
 				.bind("name", "Example Customer")
 				.bind("emailAddress", normalizeEmailAddress("customer@soklet.com"))
-				.bind("passwordHash", passwordManager.hashPassword("customer-password"))
+				.bind("passwordHash", Parameters.secure(accountService.hashPassword("customer-password")))
 				.bind("timeZone", ZoneId.of("America/Sao_Paulo"))
 				.bind("locale", Locale.forLanguageTag("pt-BR"))
 				.execute();
@@ -229,7 +230,7 @@ public class App {
 				CREATE TABLE toy (
 					toy_id UUID PRIMARY KEY,
 					name VARCHAR(256) NOT NULL,
-					price DECIMAL(10,2) NOT NULL,
+					price DECIMAL(12,4) NOT NULL,
 					currency VARCHAR(8) NOT NULL,
 					created_at TIMESTAMP DEFAULT NOW() NOT NULL,
 					CONSTRAINT toy_name_unique_idx UNIQUE(name)
@@ -241,7 +242,7 @@ public class App {
 					purchase_id UUID PRIMARY KEY,
 					account_id UUID NOT NULL REFERENCES account,
 					toy_id UUID NOT NULL REFERENCES toy,
-					price DECIMAL(10,2) NOT NULL,
+					price DECIMAL(12,4) NOT NULL,
 					currency VARCHAR(8) NOT NULL,
 					credit_card_txn_id VARCHAR(256) NOT NULL,
 					created_at TIMESTAMP DEFAULT NOW() NOT NULL

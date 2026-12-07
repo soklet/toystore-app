@@ -76,13 +76,38 @@ test('projection retains only display strings, preserves server formatting and t
   assert.equal(Object.isFrozen(projected.toys[0]), true);
 });
 
-test('malformed, error and excessive results are rejected atomically; empty catalog is valid', () => {
+test('malformed and error results are rejected atomically; empty catalog is valid', () => {
   for (const invalid of [null, {}, { ...result(), isError: true }, { structuredContent: [] },
-    { structuredContent: { summary: 'x', toys: Array(MAX_DISPLAY_ITEMS + 1).fill({}) } },
+    { structuredContent: { summary: null, toys: [] } },
     { structuredContent: { summary: 'x', toys: [{}] } },
     { structuredContent: { summary: 'x', toys: [{ ...result().structuredContent.toys[0], currencyCode: '<x>' }] } }])
     assert.throws(() => projectCatalog(invalid), /CATALOG_RESULT_INVALID/);
-  assert.deepEqual(projectCatalog({ structuredContent: { summary: 'No toys.', toys: [] } }), { locale: 'en-US', summary: 'No toys.', toys: [] });
+  assert.deepEqual(projectCatalog({ structuredContent: { summary: 'No toys.', toys: [] } }),
+    { locale: 'en-US', summary: 'No toys.', toys: [], total: 0 });
+});
+
+for (const [locale, range] of [
+  ['en-US', 'Showing the first 2,000 of 2,001 toys.'],
+  ['de-DE', 'Angezeigt werden die ersten 2.000 von 2.001 Spielzeugen.'],
+  ['pt-BR', 'Exibindo os primeiros 2.000 de 2.001 brinquedos.'],
+]) test(`large catalogs render a bounded list and a localized count in ${locale}`, async () => {
+  const response = result('Kite', locale);
+  const toy = response.structuredContent.toys[0];
+  const toys = Array.from({ length: MAX_DISPLAY_ITEMS + 1 }, (_, i) => ({ ...toy, name: String(i + 1) }));
+  // The fallback for plain-text clients can be much longer than the displayed heading.
+  response.structuredContent.summary = 'Catalog\n' + 'x'.repeat(262_145);
+  response.structuredContent.toys = toys;
+  const f = fixture({ callServerTool: async () => ({ structuredContent: {
+    locale, summary: 'Catalog', toys: toys.slice(0, MAX_DISPLAY_ITEMS) } }) });
+  await f.controller.ready;
+  f.app.ontoolresult(response);
+  assert.equal(f.nodes.root.dataset.state, 'ready');
+  assert.equal(f.nodes.items.children.length, MAX_DISPLAY_ITEMS);
+  assert.equal(f.nodes.items.children.at(-1).children[0].textContent, String(MAX_DISPLAY_ITEMS));
+  assert.equal(f.nodes.summary.textContent, `Catalog\n${range}`);
+  await f.submit();
+  assert.equal(f.nodes.items.children.length, MAX_DISPLAY_ITEMS);
+  assert.equal(f.nodes.summary.textContent, 'Catalog');
 });
 
 test('only supported server locales select translations; missing and valid unsupported locales use English', () => {
@@ -278,6 +303,37 @@ test('empty filter sends no query and ignores unrelated late tool notifications'
   assert.equal(f.nodes.query.value, '   ');
 });
 
+test('a long search prefix renders an empty result and can be refreshed without truncation', async () => {
+  const query = 'a'.repeat(257);
+  const f = fixture();
+  await f.controller.ready;
+  f.app.ontoolinput({ arguments: { query } });
+  f.app.ontoolresult({ structuredContent: { summary: 'No toys.', toys: [] } });
+  assert.equal(f.nodes.root.dataset.state, 'ready');
+  assert.equal(f.nodes.summary.textContent, 'No toys.');
+  assert.equal(f.nodes.query.value, query);
+  await f.submit();
+  assert.deepEqual(f.calls[0].request, { name: 'list_toys', arguments: { query } });
+  assert.equal(f.nodes.root.dataset.state, 'ready');
+});
+
+test('Enter confirms input method composition before a later Enter searches the committed text', async () => {
+  const f = fixture();
+  await f.controller.ready;
+  f.app.ontoolresult(result());
+  f.nodes.query.value = 'おも';
+  for (const event of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+    f.nodes.query.listeners.keydown({ key: 'Enter', ...event, preventDefault: assert.fail });
+    assert.equal(f.calls.length, 0);
+  }
+
+  f.nodes.query.value = 'おもちゃ';
+  f.nodes.query.listeners.keydown({ key: 'Enter', isComposing: false, preventDefault() {} });
+  await turn();
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls[0].request, { name: 'list_toys', arguments: { query: 'おもちゃ' } });
+});
+
 test('Enter refreshes without native form submission and other keys do not call the bridge', async () => {
   const f = fixture();
   await f.controller.ready;
@@ -292,6 +348,27 @@ test('Enter refreshes without native form submission and other keys do not call 
   assert.equal(prevented, true);
   assert.deepEqual(f.calls[0].request, { name: 'list_toys', arguments: { query: 'Maple' } });
   assert.equal(f.nodes.root.dataset.state, 'ready');
+});
+
+test('replies addressed to a second bridge leave initialization and refresh active', async () => {
+  const connecting = deferred();
+  const refreshing = deferred();
+  const f = fixture({ connect: () => connecting.promise, callServerTool: () => refreshing.promise });
+  const unclaimedReply = new Error('Received a response for an unknown message ID: {"id":1,"result":"private-other-bridge"}');
+  f.app.onerror(unclaimedReply);
+  assert.equal(f.nodes.root.dataset.state, 'waiting');
+  connecting.resolve();
+  await f.controller.ready;
+  f.app.ontoolresult(result('Old toy'));
+  const refresh = f.submit();
+  f.app.onerror(unclaimedReply);
+  assert.equal(f.nodes.root.dataset.state, 'pending');
+  assert.equal(f.nodes.items.children.length, 0);
+  refreshing.resolve(result('New toy'));
+  await refresh;
+  assert.equal(f.nodes.root.dataset.state, 'ready');
+  assert.match(f.nodes.items.textContent, /New toy/);
+  assert.doesNotMatch(f.nodes.items.textContent, /private-other-bridge|Old toy/);
 });
 
 test('form submit fallback prevents navigation and preserves the same bridge behavior', async () => {
@@ -491,6 +568,7 @@ test('checked-in HTML is a self-contained bounded artifact with notices and no e
   assert.match(html, /@modelcontextprotocol\/ext-apps\/LICENSE/);
   assert.match(html, /Permission is hereby granted/);
   assert.match(html, /<form id="catalog-filter">/);
+  assert.doesNotMatch(html, /<input[^>]*id="catalog-query"[^>]*maxlength/i);
   assert.match(html, /id="catalog-refresh" type="button"/);
   assert.match(html, /role="status" aria-live="polite"/);
 });

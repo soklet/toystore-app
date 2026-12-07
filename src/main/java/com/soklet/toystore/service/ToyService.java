@@ -24,6 +24,7 @@ import com.pyranid.Database;
 import com.pyranid.DatabaseException;
 import com.pyranid.TransactionResult;
 import com.soklet.ResourcePath;
+import com.soklet.SseConnection;
 import com.soklet.SseEvent;
 import com.soklet.SseServer;
 import com.soklet.toystore.CurrentContext;
@@ -38,6 +39,7 @@ import com.soklet.toystore.model.db.Purchase;
 import com.soklet.toystore.model.db.Toy;
 import com.soklet.toystore.util.CreditCardProcessor;
 import com.soklet.toystore.util.CreditCardProcessor.CreditCardPaymentException;
+import com.soklet.toystore.util.Formatter;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -45,7 +47,6 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.math.BigDecimal;
-import java.text.NumberFormat;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.util.Currency;
@@ -56,6 +57,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 
+import static com.soklet.toystore.util.Normalizer.priceFractionDigits;
 import static com.soklet.toystore.util.Normalizer.trimAggressivelyToNull;
 import static com.soklet.toystore.util.Validator.isValidCreditCardNumber;
 import static java.util.Objects.requireNonNull;
@@ -84,6 +86,8 @@ public class ToyService {
 	@NonNull
 	private final Strings strings;
 	@NonNull
+	private final Formatter formatter;
+	@NonNull
 	private final Logger logger;
 
 	@Inject
@@ -94,7 +98,8 @@ public class ToyService {
 										@NonNull PurchaseResponseFactory purchaseResponseFactory,
 										@NonNull Gson gson,
 										@NonNull Database database,
-										@NonNull Strings strings) {
+										@NonNull Strings strings,
+										@NonNull Formatter formatter) {
 		requireNonNull(currentContextProvider);
 		requireNonNull(sseServer);
 		requireNonNull(creditCardProcessor);
@@ -112,6 +117,7 @@ public class ToyService {
 		this.gson = gson;
 		this.database = database;
 		this.strings = strings;
+		this.formatter = requireNonNull(formatter);
 		this.logger = LoggerFactory.getLogger(getClass());
 	}
 
@@ -132,12 +138,10 @@ public class ToyService {
 		if (query == null)
 			return findToys();
 
-		// Naïve "LIKE" search (a real system would use Postgres' advanced search features or a separate search engine).
-		// Avoids SQL injection by using parameterized query with "?"
 		return getDatabase().query("""
 						  SELECT *
 						  FROM toy
-						  WHERE LOWER(name) LIKE CONCAT(LOWER(:query), '%')
+						  WHERE POSITION(LOWER(:query) IN LOWER(name)) = 1
 						  ORDER BY name
 						""")
 				.bind("query", query)
@@ -158,14 +162,7 @@ public class ToyService {
 				.fetchObject(Toy.class);
 	}
 
-	@NonNull
-	public UUID createToy(@NonNull ToyCreateRequest request) {
-		requireNonNull(request);
-
-		UUID toyId = UUID.randomUUID();
-		String name = trimAggressivelyToNull(request.name());
-		BigDecimal price = request.price();
-		Currency currency = request.currency();
+	private void validateToy(@Nullable String name, @Nullable BigDecimal price, @Nullable Currency currency) {
 		ErrorCollector errorCollector = new ErrorCollector();
 
 		if (name == null)
@@ -179,12 +176,26 @@ public class ToyService {
 			errorCollector.addFieldError("price", getStrings().get("Price cannot be negative."));
 		else if (price.compareTo(new BigDecimal("99999999.99")) > 0)
 			errorCollector.addFieldError("price", getStrings().get("Price cannot exceed 99999999.99."));
+		else if (currency != null && price.stripTrailingZeros().scale() > priceFractionDigits(currency))
+			errorCollector.addFieldError("price", getStrings().get("Price has too many decimal places for {{currency}}.",
+					Map.of("currency", currency.getCurrencyCode())));
 
 		if (currency == null)
 			errorCollector.addFieldError("currency", getStrings().get("Currency is required."));
 
 		if (errorCollector.hasErrors())
 			throw ApplicationException.fromStatusCodeAndErrors(422, errorCollector);
+	}
+
+	@NonNull
+	public UUID createToy(@NonNull ToyCreateRequest request) {
+		requireNonNull(request);
+
+		UUID toyId = UUID.randomUUID();
+		String name = trimAggressivelyToNull(request.name());
+		BigDecimal price = request.price();
+		Currency currency = request.currency();
+		validateToy(name, price, currency);
 
 		if (getLogger().isInfoEnabled())
 			getLogger().info("Creating toy '{}', which costs {}", name, formatPriceForDisplay(price, currency));
@@ -234,40 +245,23 @@ public class ToyService {
 	}
 
 	@NonNull
-	public Boolean updateToy(@NonNull ToyUpdateRequest request) {
+	public Optional<Toy> updateToy(@NonNull ToyUpdateRequest request) {
 		requireNonNull(request);
 
 		UUID toyId = request.toyId();
 		String name = trimAggressivelyToNull(request.name());
 		BigDecimal price = request.price();
 		Currency currency = request.currency();
-		ErrorCollector errorCollector = new ErrorCollector();
-
-		if (name == null)
-			errorCollector.addFieldError("name", getStrings().get("Name is required."));
-		else if (name.length() > 256)
-			errorCollector.addFieldError("name", getStrings().get("Name cannot exceed 256 characters."));
-
-		if (price == null)
-			errorCollector.addFieldError("price", getStrings().get("Price is required."));
-		else if (price.compareTo(BigDecimal.ZERO) < 0)
-			errorCollector.addFieldError("price", getStrings().get("Price cannot be negative."));
-		else if (price.compareTo(new BigDecimal("99999999.99")) > 0)
-			errorCollector.addFieldError("price", getStrings().get("Price cannot exceed 99999999.99."));
-
-		if (currency == null)
-			errorCollector.addFieldError("currency", getStrings().get("Currency is required."));
-
-		if (errorCollector.hasErrors())
-			throw ApplicationException.fromStatusCodeAndErrors(422, errorCollector);
+		validateToy(name, price, currency);
 
 		if (getLogger().isInfoEnabled())
 			getLogger().info("Updating toy ID {} to '{}', which costs {}", toyId, name, formatPriceForDisplay(price, currency));
 
-		boolean updated;
+		Optional<Toy> updatedToy;
 
 		try {
-			updated = getDatabase().query("""
+			// HSQLDB returns the requested columns from the row affected by this update.
+			updatedToy = getDatabase().query("""
 							UPDATE toy
 							SET name=:name, price=:price, currency=:currency
 							WHERE toy_id=:toyId
@@ -276,7 +270,7 @@ public class ToyService {
 					.bind("price", price)
 					.bind("currency", currency)
 					.bind("toyId", toyId)
-					.execute() > 0;
+					.executeReturningGeneratedKey(Toy.class, "TOY_ID", "NAME", "PRICE", "CURRENCY", "CREATED_AT");
 		} catch (DatabaseException e) {
 			// If this is a unique constraint violation on the 'name' field, handle it specially
 			// by exposing a helpful message to the caller
@@ -292,21 +286,17 @@ public class ToyService {
 			}
 		}
 
-		if (updated) {
-			Toy toyToBroadcast = findToyById(toyId).get();
+		updatedToy.ifPresent(toy -> broadcastSseEvent((@NonNull BroadcastKey broadcastKey) -> {
+			CurrentContext clientCurrentContext = CurrentContext.with(broadcastKey.locale(), broadcastKey.timeZone()).build();
 
-			broadcastSseEvent((@NonNull BroadcastKey broadcastKey) -> {
-				CurrentContext clientCurrentContext = CurrentContext.with(broadcastKey.locale(), broadcastKey.timeZone()).build();
+			return clientCurrentContext.run(() ->
+					SseEvent.withEvent("toy-updated")
+							.data(getGson().toJson(Map.of("toy", getToyResponseFactory().create(toy))))
+							.build()
+			);
+		}));
 
-				return clientCurrentContext.run(() ->
-						SseEvent.withEvent("toy-updated")
-								.data(getGson().toJson(Map.of("toy", getToyResponseFactory().create(toyToBroadcast))))
-								.build()
-				);
-			});
-		}
-
-		return updated;
+		return updatedToy;
 	}
 
 	@NonNull
@@ -464,14 +454,11 @@ public class ToyService {
 				// based on client-specific context.  For example, we should broadcast Brazilian Portuguese to clients who had pt-BR locale
 				// at SSE handshake time.
 
-				// First, define how we convert an SSE connection's client context object (if available) into a BroadcastKey
-				Function<Object, BroadcastKey> broadcastKeySelector = (@Nullable Object clientContext) -> {
-					CurrentContext currentContext = (CurrentContext) clientContext;
-
-					if (currentContext == null)
-						throw new IllegalStateException();
-
-					return new BroadcastKey(currentContext.getLocale(), currentContext.getTimeZone());
+				// Every connection on this path gets a CurrentContext during its handshake.
+				Function<SseConnection, Optional<BroadcastKey>> broadcastKeySelector = connection -> {
+					CurrentContext currentContext = connection.getClientContext(CurrentContext.class)
+							.orElseThrow(() -> new IllegalStateException("Missing Toy Store SSE client context"));
+					return Optional.of(new BroadcastKey(currentContext.getLocale(), currentContext.getTimeZone()));
 				};
 
 				// Then, define how we convert that BroadcastKey into a Server-Sent Event
@@ -484,7 +471,7 @@ public class ToyService {
 				// With those two methods, we can now efficiently broadcast the event to all locale/timezone combinations
 				// The SSE transport can finish draining before this HTTP transaction.
 				getSseServer().acquireBroadcaster(resourcePath).ifPresent(sseBroadcaster ->
-						sseBroadcaster.broadcastEvent(broadcastKeySelector, sseEventGenerator));
+						sseBroadcaster.broadcastEventBy(broadcastKeySelector, sseEventGenerator));
 			}
 		});
 	}
@@ -508,9 +495,7 @@ public class ToyService {
 		requireNonNull(price);
 		requireNonNull(currency);
 
-		NumberFormat currencyFormatter = NumberFormat.getCurrencyInstance(getCurrentContext().getLocale());
-		currencyFormatter.setCurrency(currency);
-		return currencyFormatter.format(price);
+		return this.formatter.currencyFormatter(getCurrentContext().getLocale(), currency).format(price);
 	}
 
 	@NonNull

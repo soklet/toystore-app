@@ -1,5 +1,4 @@
 export const BRIDGE_TIMEOUT_MS = 10_000;
-export const MAX_QUERY_LENGTH = 256;
 export const MAX_DISPLAY_ITEMS = 2_000;
 
 const COPY = Object.freeze({
@@ -7,6 +6,7 @@ const COPY = Object.freeze({
     title: 'Toy Store catalog', eyebrow: 'Toy Store · Read-only', heading: 'Browse the catalog',
     intro: 'A little inspiration for the next playtime.', queryLabel: 'Name starts with',
     placeholder: 'All toys', refresh: 'Refresh', viewLabel: 'Toy catalog', added: 'Added',
+    showing: (shown, total) => `Showing the first ${shown} of ${total} toys.`,
     footer: 'Read-only view. Prices and dates are formatted by Toy Store. Refresh uses your current authorized connection.',
     waiting: 'Connecting to the catalog…', pending: 'Refreshing the catalog…',
     error: 'The catalog is unavailable. Reopen this view to try again.',
@@ -17,6 +17,7 @@ const COPY = Object.freeze({
     title: 'Toy Store – Katalog', eyebrow: 'Toy Store · Schreibgeschützt', heading: 'Im Katalog stöbern',
     intro: 'Ein wenig Inspiration für die nächste Spielzeit.', queryLabel: 'Name beginnt mit',
     placeholder: 'Alle Spielzeuge', refresh: 'Aktualisieren', viewLabel: 'Spielzeugkatalog', added: 'Hinzugefügt am',
+    showing: (shown, total) => `Angezeigt werden die ersten ${shown} von ${total} Spielzeugen.`,
     footer: 'Schreibgeschützte Ansicht. Preise und Datumsangaben werden von Toy Store formatiert. Die Aktualisierung verwendet Ihre aktuelle autorisierte Verbindung.',
     waiting: 'Verbindung zum Katalog wird hergestellt…', pending: 'Katalog wird aktualisiert…',
     error: 'Der Katalog ist nicht verfügbar. Öffnen Sie diese Ansicht erneut, um es noch einmal zu versuchen.',
@@ -27,6 +28,7 @@ const COPY = Object.freeze({
     title: 'Catálogo da Toy Store', eyebrow: 'Toy Store · Somente leitura', heading: 'Explore o catálogo',
     intro: 'Um pouco de inspiração para a próxima brincadeira.', queryLabel: 'Nome começa com',
     placeholder: 'Todos os brinquedos', refresh: 'Atualizar', viewLabel: 'Catálogo de brinquedos', added: 'Adicionado em',
+    showing: (shown, total) => `Exibindo os primeiros ${shown} de ${total} brinquedos.`,
     footer: 'Visualização somente para leitura. Os preços e as datas são formatados pela Toy Store. A atualização usa sua conexão autorizada atual.',
     waiting: 'Conectando ao catálogo…', pending: 'Atualizando o catálogo…',
     error: 'O catálogo não está disponível. Reabra esta visualização para tentar novamente.',
@@ -47,8 +49,8 @@ function localeFor(data) {
   return Object.hasOwn(COPY, locale) ? locale : 'en-US';
 }
 
-function displayText(value, maximum = 1_024) {
-  if (typeof value !== 'string' || value.length === 0 || value.length > maximum)
+function displayText(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 1_024)
     throw new Error('CATALOG_RESULT_INVALID');
   return value;
 }
@@ -58,20 +60,20 @@ function displayText(value, maximum = 1_024) {
 export function projectCatalog(result) {
   const data = result?.structuredContent;
   if (result?.isError || !data || typeof data !== 'object' || Array.isArray(data)
-      || !Array.isArray(data.toys) || data.toys.length > MAX_DISPLAY_ITEMS)
+      || typeof data.summary !== 'string' || !data.summary.length || !Array.isArray(data.toys))
     throw new Error('CATALOG_RESULT_INVALID');
   const locale = localeFor(data);
   // show_toy_catalog appends catalog details for plain-text clients. The cards
   // already contain those details, so retain only its count heading here.
-  const summary = displayText(data.summary, 262_144).split('\n', 1)[0];
-  const toys = data.toys.map(toy => {
+  const summary = data.summary.split('\n', 1)[0];
+  const toys = data.toys.slice(0, MAX_DISPLAY_ITEMS).map(toy => {
     if (!toy || typeof toy !== 'object' || Array.isArray(toy)
         || typeof toy.currencyCode !== 'string' || !/^[A-Z]{3}$/.test(toy.currencyCode))
       throw new Error('CATALOG_RESULT_INVALID');
     return Object.freeze({ name: displayText(toy.name), priceDescription: displayText(toy.priceDescription),
       currencyCode: toy.currencyCode, createdAtDescription: displayText(toy.createdAtDescription) });
   });
-  return Object.freeze({ locale, summary, toys: Object.freeze(toys) });
+  return Object.freeze({ locale, summary, toys: Object.freeze(toys), total: data.toys.length });
 }
 
 export function mountCatalog({ app, document, timers = globalThis }) {
@@ -169,7 +171,12 @@ export function mountCatalog({ app, document, timers = globalThis }) {
     const data = projectCatalog(result);
     applyLocale(data.locale);
     clear('ready');
-    nodes.summary.textContent = data.summary;
+    if (data.toys.length < data.total) {
+      const numbers = new Intl.NumberFormat(data.locale);
+      nodes.summary.textContent = `${data.summary}\n${copy.showing(numbers.format(data.toys.length), numbers.format(data.total))}`;
+    } else {
+      nodes.summary.textContent = data.summary;
+    }
     const cards = data.toys.map(toy => {
       const card = element('li', 'toy');
       const price = element('p', 'price');
@@ -207,7 +214,6 @@ export function mountCatalog({ app, document, timers = globalThis }) {
     event?.preventDefault();
     if (terminal || !connected || state !== 'ready') return;
     const query = nodes.query.value.trim();
-    if (query.length > MAX_QUERY_LENGTH) { stop('error'); return; }
     const started = ++generation;
     clear('pending');
     try {
@@ -224,7 +230,7 @@ export function mountCatalog({ app, document, timers = globalThis }) {
   app.ontoolinput = input => {
     if (terminal || initialResultSeen) return;
     const query = input?.arguments?.query;
-    if (query !== undefined && (typeof query !== 'string' || query.length > MAX_QUERY_LENGTH)) {
+    if (query !== undefined && typeof query !== 'string') {
       stop('error'); return;
     }
     nodes.query.value = query ?? '';
@@ -236,7 +242,12 @@ export function mountCatalog({ app, document, timers = globalThis }) {
     try { render(result); } catch { stop('error'); }
   };
   app.ontoolcancelled = () => stop('error');
-  app.onerror = () => stop('error');
+  app.onerror = error => {
+    // A host can install another bridge in this frame. The pinned SDK reports
+    // its replies via this diagnostic, whose message contains the full reply.
+    if (error instanceof Error && error.message.startsWith('Received a response for an unknown message ID: ')) return;
+    stop('error');
+  };
   app.onclose = () => stop('error', false);
   app.onteardown = async () => { stop('closed', false); return {}; };
   app.onhostcontextchanged = context => {
@@ -249,7 +260,8 @@ export function mountCatalog({ app, document, timers = globalThis }) {
   // form submission to dispatch the bridge call (and never navigate the frame).
   nodes.refresh.addEventListener('click', refresh);
   nodes.query.addEventListener('keydown', event => {
-    if (event.key === 'Enter') {
+    // Some input methods report keyCode 229 on the Enter that finishes composition.
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       void refresh();
     }

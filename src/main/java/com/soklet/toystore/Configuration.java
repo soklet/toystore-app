@@ -27,6 +27,7 @@ import org.jspecify.annotations.NonNull;
 import javax.annotation.concurrent.ThreadSafe;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -91,6 +92,12 @@ public class Configuration {
 	@NonNull
 	private final Set<@NonNull String> mcpServerAllowedHosts;
 	@NonNull
+	private final URI oauthIssuerOrigin;
+	@NonNull
+	private final URI oauthResourceUri;
+	@NonNull
+	private final URI oauthClientRedirectUri;
+	@NonNull
 	private final Duration accessTokenExpiration;
 	@NonNull
 	private final Duration sseAccessTokenExpiration;
@@ -134,6 +141,12 @@ public class Configuration {
 			allowedHosts.add(host);
 		}
 		this.mcpServerAllowedHosts = Set.copyOf(allowedHosts);
+		this.oauthIssuerOrigin = URI.create(environmentVariables.getOrDefault("TOYSTORE_OAUTH_ISSUER",
+				"http://127.0.0.1:" + this.port));
+		this.oauthResourceUri = URI.create(environmentVariables.getOrDefault("TOYSTORE_OAUTH_RESOURCE",
+				"http://127.0.0.1:" + this.mcpServerPort + "/mcp"));
+		this.oauthClientRedirectUri = URI.create(environmentVariables.getOrDefault("TOYSTORE_OAUTH_REDIRECT_URI",
+				"http://127.0.0.1/oauth/callback"));
 		this.accessTokenExpiration = Duration.ofSeconds(configFile.accessTokenExpirationInSeconds());
 		this.sseAccessTokenExpiration = Duration.ofSeconds(configFile.sseAccessTokenExpirationInSeconds());
 		this.mcpAccessTokenExpiration = Duration.ofSeconds(configFile.mcpAccessTokenExpirationInSeconds());
@@ -334,6 +347,21 @@ public class Configuration {
 	@NonNull
 	public Set<@NonNull String> getMcpServerAllowedHosts() {
 		return this.mcpServerAllowedHosts;
+	}
+
+	@NonNull
+	public URI getOAuthIssuerOrigin() {
+		return this.oauthIssuerOrigin;
+	}
+
+	@NonNull
+	public URI getOAuthResourceUri() {
+		return this.oauthResourceUri;
+	}
+
+	@NonNull
+	public URI getOAuthClientRedirectUri() {
+		return this.oauthClientRedirectUri;
 	}
 
 	@NonNull

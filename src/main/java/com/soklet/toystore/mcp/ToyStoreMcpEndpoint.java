@@ -21,6 +21,9 @@ import com.google.inject.Inject;
 import com.google.inject.Provider;
 import com.lokalized.Strings;
 import com.soklet.McpAppResourceMetadata;
+import com.soklet.McpCompleteResult;
+import com.soklet.McpOperationResult;
+import com.soklet.McpProtocolErrorResult;
 import com.soklet.McpJsonRpcError;
 import com.soklet.McpJsonRpcException;
 import com.soklet.McpProtocolVersion;
@@ -29,6 +32,7 @@ import com.soklet.McpResourceDescriptor;
 import com.soklet.McpResourceListContext;
 import com.soklet.McpResourceOutput;
 import com.soklet.McpResourcePage;
+import com.soklet.McpResourceReadContext;
 import com.soklet.McpTextResourceContents;
 import com.soklet.annotation.McpAppTool;
 import com.soklet.annotation.McpResourceList;
@@ -68,7 +72,8 @@ import static java.util.Objects.requireNonNull;
  */
 @ThreadSafe
 @McpServerEndpoint(
-		protocolVersions = McpProtocolVersion.V2026_07_28,
+		protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28},
+		sessionProtocolVersions = McpProtocolVersion.V2025_11_25,
 		subscriptionProtocolVersions = McpProtocolVersion.V2026_07_28,
 		path = "/mcp",
 		name = "toystore",
@@ -113,7 +118,7 @@ public final class ToyStoreMcpEndpoint {
 
 	@NonNull
 	@McpTool(
-			protocolVersions = McpProtocolVersion.V2026_07_28,
+			protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28},
 			name = "list_toys",
 			title = "List toys",
 			description = "Lists toys in the catalog. Optionally filter by a toy-name prefix.",
@@ -150,13 +155,13 @@ public final class ToyStoreMcpEndpoint {
 
 	@NonNull
 	@McpTool(
-			protocolVersions = McpProtocolVersion.V2026_07_28,
+			protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28},
 			name = "show_toy_catalog",
 			title = "Show toy catalog",
 			description = "Shows the read-only toy catalog with an optional toy-name prefix filter. Apps-capable clients can display an interactive catalog view.",
 			structuredContentMirroredAsText = false
 	)
-	@McpAppTool(protocolVersions = McpProtocolVersion.V2026_07_28,
+	@McpAppTool(protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28},
 			resourceUri = CATALOG_APP_URI)
 	public ToyListResult showToyCatalog(
 			@McpToolArgument(
@@ -176,7 +181,7 @@ public final class ToyStoreMcpEndpoint {
 
 	@NonNull
 	@McpTool(
-			protocolVersions = McpProtocolVersion.V2026_07_28,
+			protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28},
 			name = "get_toy",
 			title = "Get toy",
 			description = "Gets a toy by its ID.",
@@ -200,12 +205,16 @@ public final class ToyStoreMcpEndpoint {
 	}
 
 	@NonNull
-	@McpResourceList(protocolVersions = McpProtocolVersion.V2026_07_28)
+	@McpResourceList(protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28})
 	public McpResourcePage listToyResources(
 			@NonNull McpRequestContext requestContext,
 			@NonNull McpResourceListContext resourceListContext) {
 		requireNonNull(requestContext);
 		requireNonNull(resourceListContext);
+
+		if (resourceListContext.getCursor().isPresent())
+			throw new McpJsonRpcException(McpJsonRpcError.fromInvalidParameters(
+					getStrings().get("Invalid resource list cursor.")));
 
 		List<McpResourceDescriptor> resources = new ArrayList<>(getToyService().findToys().stream()
 				.map(toy -> {
@@ -232,7 +241,7 @@ public final class ToyStoreMcpEndpoint {
 
 	@NonNull
 	@McpResource(
-			protocolVersions = McpProtocolVersion.V2026_07_28,
+			protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28},
 			uri = CATALOG_APP_URI,
 			name = "toy_catalog_view",
 			title = "Toy catalog view",
@@ -248,33 +257,34 @@ public final class ToyStoreMcpEndpoint {
 
 	@NonNull
 	@McpResource(
-			protocolVersions = McpProtocolVersion.V2026_07_28,
+			protocolVersions = {McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28},
 			uri = "toystore://toys/{toyId}",
 			name = "toy",
 			title = "Toy catalog entry",
 			mimeType = "application/json",
 			description = "Localized Toy Store catalog entry."
 	)
-	public McpResourceOutput toy(
+	public McpOperationResult toy(
+			@NonNull McpResourceReadContext context,
 			@McpResourceUriParameter(name = "toyId") @NonNull String toyId) {
 		requireNonNull(toyId);
-		UUID parsedToyId = parseToyId(toyId);
-		Toy toy;
-
+		UUID parsedToyId;
 		try {
-			toy = findToyOrThrow(parsedToyId);
-		} catch (NotFoundException exception) {
-			throw new McpJsonRpcException(McpJsonRpcError.fromApplication(
-					-31904, getStrings().get("Toy not found.")));
+			parsedToyId = UUID.fromString(toyId);
+		} catch (IllegalArgumentException invalidId) {
+			return McpProtocolErrorResult.fromError(McpJsonRpcError.fromInvalidParameters(
+					getStrings().get("The toyId argument must be a UUID.")));
 		}
+		Optional<Toy> toy = getToyService().findToyById(parsedToyId);
+		if (toy.isEmpty())
+			return McpProtocolErrorResult.fromError(McpJsonRpcError.fromResourceNotFound(context.getUri()));
 
-		ToyResponseHolder response = new ToyResponseHolder(
-				getToyResponseFactory().create(toy));
-		return McpResourceOutput.fromContent(
+		ToyResponseHolder response = new ToyResponseHolder(getToyResponseFactory().create(toy.orElseThrow()));
+		return McpCompleteResult.fromResourceOutput(McpResourceOutput.fromContent(
 				McpTextResourceContents.withUriAndText(
 						toyUri(parsedToyId), getGson().toJson(response))
 						.mimeType("application/json")
-						.build());
+						.build()));
 	}
 
 	@NonNull

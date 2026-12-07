@@ -20,24 +20,26 @@ import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.lokalized.Strings;
 import com.pyranid.Database;
+import com.revetsec.oauth.BearerTokenResult;
+import com.revetsec.oauth.VerifiedAccessToken;
+import com.revetsec.password.PasswordHashResult;
+import com.revetsec.password.PasswordHasher;
+import com.revetsec.password.PasswordVerificationResult;
 import com.soklet.toystore.Configuration;
 import com.soklet.toystore.exception.ApplicationException;
 import com.soklet.toystore.exception.ApplicationException.ErrorCollector;
 import com.soklet.toystore.model.api.request.AccountAuthenticateRequest;
-import com.soklet.toystore.model.auth.AccessToken;
-import com.soklet.toystore.model.auth.AccessToken.AccessTokenResult;
-import com.soklet.toystore.model.auth.AccessToken.Audience;
-import com.soklet.toystore.model.auth.AccessToken.Scope;
+import com.soklet.toystore.model.auth.AccessTokens;
+import com.soklet.toystore.model.auth.AccessTokens.Audience;
+import com.soklet.toystore.model.auth.AccessTokens.Scope;
 import com.soklet.toystore.model.db.Account;
-import com.soklet.toystore.util.PasswordManager;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -56,10 +58,11 @@ import static java.util.Objects.requireNonNull;
 @Singleton
 public class AccountService {
 	public sealed interface AccessTokenEvaluation {
-		record Authenticated(@NonNull Account account)
+		record Authenticated(@NonNull Account account, @NonNull Instant expiresAt)
 				implements AccessTokenEvaluation {
 			public Authenticated {
 				requireNonNull(account);
+				requireNonNull(expiresAt);
 			}
 		}
 
@@ -77,32 +80,34 @@ public class AccountService {
 	@NonNull
 	private final Configuration configuration;
 	@NonNull
-	private final PasswordManager passwordManager;
+	private final PasswordHasher passwordHasher;
+	@NonNull
+	private final AccessTokens accessTokens;
 	@NonNull
 	private final String unknownAccountPasswordHash;
 	@NonNull
 	private final Database database;
 	@NonNull
 	private final Strings strings;
-	@NonNull
-	private final Logger logger;
 
 	@Inject
 	public AccountService(@NonNull Configuration configuration,
-												@NonNull PasswordManager passwordManager,
+												@NonNull PasswordHasher passwordHasher,
+												@NonNull AccessTokens accessTokens,
 												@NonNull Database database,
 												@NonNull Strings strings) {
 		requireNonNull(configuration);
-		requireNonNull(passwordManager);
+		requireNonNull(passwordHasher);
+		requireNonNull(accessTokens);
 		requireNonNull(database);
 		requireNonNull(strings);
 
 		this.configuration = configuration;
-		this.passwordManager = passwordManager;
-		this.unknownAccountPasswordHash = passwordManager.hashPassword(UUID.randomUUID().toString());
+		this.passwordHasher = passwordHasher;
+		this.accessTokens = accessTokens;
+		this.unknownAccountPasswordHash = hashPassword(UUID.randomUUID().toString());
 		this.database = database;
 		this.strings = strings;
-		this.logger = LoggerFactory.getLogger(getClass());
 	}
 
 	@NonNull
@@ -119,8 +124,40 @@ public class AccountService {
 				.fetchObject(Account.class);
 	}
 
+	public record AuthenticatedAccount(@NonNull Account account, @NonNull String accessToken) {
+		public AuthenticatedAccount {
+			requireNonNull(account);
+			requireNonNull(accessToken);
+		}
+
+		@Override
+		public String toString() {
+			return "AuthenticatedAccount[accountId=" + account.accountId() + ", accessToken=[REDACTED]]";
+		}
+	}
+
 	@NonNull
-	public AccessToken authenticateAccount(@NonNull AccountAuthenticateRequest request) {
+	public final String hashPassword(@NonNull String password) {
+		char[] characters = password.toCharArray();
+		try {
+			if (this.passwordHasher.hashResult(characters) instanceof PasswordHashResult.Succeeded succeeded)
+				return succeeded.getPasswordHash().getStoredForm();
+			throw new IllegalStateException("Could not hash a Toy Store demo password");
+		} finally {
+			Arrays.fill(characters, '\0');
+		}
+	}
+
+	@NonNull
+	public AuthenticatedAccount authenticateAccount(@NonNull AccountAuthenticateRequest request) {
+		Account account = verifyAccountCredentials(request);
+		String accessToken = issueAccessToken(account, getConfiguration().getAccessTokenExpiration(),
+				Audience.API, Set.of(Scope.API_READ, Scope.API_WRITE));
+		return new AuthenticatedAccount(account, accessToken);
+	}
+
+	@NonNull
+	public Account verifyAccountCredentials(@NonNull AccountAuthenticateRequest request) {
 		requireNonNull(request);
 
 		String emailAddress = trimAggressivelyToNull(request.emailAddress());
@@ -149,120 +186,86 @@ public class AccountService {
 				.fetchObject(Account.class)
 				.orElse(null);
 
-		// Unknown accounts pay the same password-verification work as a wrong
-		// password for an existing account, instead of revealing existence by skipping it.
-		boolean passwordMatches = getPasswordManager().verifyPassword(password,
-				account == null ? this.unknownAccountPasswordHash : account.passwordHash());
-		if (account == null || !passwordMatches)
+		// Unknown accounts pay the same verification cost as a wrong password.
+		char[] characters = password.toCharArray();
+		PasswordVerificationResult verification;
+		try {
+			verification = this.passwordHasher.verifyResult(characters,
+					account == null ? this.unknownAccountPasswordHash : account.passwordHash());
+		} finally {
+			Arrays.fill(characters, '\0');
+		}
+
+		if (verification instanceof PasswordVerificationResult.Unavailable)
+			throw ApplicationException.withStatusCodeAndGeneralError(503,
+					getStrings().get("An unexpected error occurred.")).build();
+
+		if (account == null || !(verification instanceof PasswordVerificationResult.Matched))
 			throw ApplicationException.withStatusCode(401)
 					.generalError(getStrings().get("Sorry, we could not authenticate you."))
 					.build();
 
-		return issueAccessToken(
-				account,
-				getConfiguration().getAccessTokenExpiration(),
-				Audience.API,
-				Set.of(
-						Scope.API_READ,
-						Scope.API_WRITE
-				)
-		);
+		return account;
 	}
 
 	@NonNull
-	public AccessToken issueAccessToken(@NonNull Account account,
-																			@NonNull Duration expiration,
-																			@NonNull Audience audience,
-																			@NonNull Set<@NonNull Scope> scopes) {
-		requireNonNull(account);
-		requireNonNull(expiration);
-		requireNonNull(audience);
-		requireNonNull(scopes);
-
+	public String issueAccessToken(@NonNull Account account,
+																	 @NonNull Duration expiration,
+																	 @NonNull Audience audience,
+																	 @NonNull Set<@NonNull Scope> scopes) {
 		Instant issuedAt = Instant.now();
-		Instant expiresAt = issuedAt.plus(expiration);
-
-		return new AccessToken(
-				account.accountId(),
-				issuedAt,
-				expiresAt,
-				audience,
-				scopes
-		);
+		return this.accessTokens.issue(account.accountId(), issuedAt, issuedAt.plus(expiration), audience, scopes);
 	}
 
 	@NonNull
-	public Optional<Account> findAccountByAccessToken(@Nullable String accessTokenAsString,
+	public Optional<Account> findAccountByAccessToken(@NonNull BearerTokenResult credential,
 																			@NonNull Audience expectedAudience,
 																			@NonNull Set<@NonNull Scope> requiredScopes) {
-		return switch (evaluateAccessToken(accessTokenAsString, expectedAudience,
-				requiredScopes)) {
-			case AccessTokenEvaluation.Authenticated authenticated ->
-					Optional.of(authenticated.account());
-			case AccessTokenEvaluation.AuthenticationFailed ignored ->
-					Optional.empty();
-			case AccessTokenEvaluation.InsufficientScope ignored ->
-					Optional.empty();
+		return switch (evaluateAccessToken(credential, expectedAudience, requiredScopes)) {
+			case AccessTokenEvaluation.Authenticated authenticated -> Optional.of(authenticated.account());
+			case AccessTokenEvaluation.AuthenticationFailed ignored -> Optional.empty();
+			case AccessTokenEvaluation.InsufficientScope ignored -> Optional.empty();
 		};
 	}
 
 	@NonNull
 	public AccessTokenEvaluation evaluateAccessToken(
-			@Nullable String accessTokenAsString,
+			@NonNull BearerTokenResult credential,
 			@NonNull Audience expectedAudience,
 			@NonNull Set<@NonNull Scope> requiredScopes) {
-		requireNonNull(expectedAudience);
-		requireNonNull(requiredScopes);
+		return this.accessTokens.validate(credential, expectedAudience)
+				.map(token -> evaluateVerifiedAccessToken(token, requiredScopes))
+				.orElseGet(AccessTokenEvaluation.AuthenticationFailed::new);
+	}
 
-		if (accessTokenAsString == null)
+	@NonNull
+	public AccessTokenEvaluation evaluateVerifiedAccessToken(@NonNull VerifiedAccessToken token,
+			@NonNull Set<@NonNull Scope> requiredScopes) {
+		String subject = token.getSubject().orElse(null);
+		Instant expiresAt = token.getExpiresAt().orElse(null);
+		if (subject == null || expiresAt == null)
 			return new AccessTokenEvaluation.AuthenticationFailed();
 
-		AccessTokenResult accessTokenResult = AccessToken.fromStringRepresentation(accessTokenAsString, getConfiguration().getKeyPair().getPublic());
-
-		switch (accessTokenResult) {
-			case AccessTokenResult.Succeeded(@NonNull AccessToken accessToken) -> {
-				if (!accessToken.audience().equals(expectedAudience)) {
-					getLogger().warn("{} Access Token audience is invalid: {}", expectedAudience.name(), accessToken.audience());
-					return new AccessTokenEvaluation.AuthenticationFailed();
-				}
-
-				Account account = findAccountById(accessToken.accountId())
-						.orElse(null);
-				if (account == null) {
-					getLogger().debug("{} Access Token account ID {} was not found",
-							expectedAudience.name(), accessToken.accountId());
-					return new AccessTokenEvaluation.AuthenticationFailed();
-				}
-
-				if (!accessToken.scopes().containsAll(requiredScopes)) {
-					getLogger().warn("{} Access Token missing required scopes: {}", expectedAudience.name(), requiredScopes);
-					return new AccessTokenEvaluation.InsufficientScope(
-							requiredScopes);
-				}
-
-				return new AccessTokenEvaluation.Authenticated(account);
-			}
-
-			case AccessTokenResult.Expired(@NonNull AccessToken accessToken, @NonNull Instant expiredAt) ->
-					getLogger().debug("{} Access Token for account ID {} expired at {}", expectedAudience.name(), accessToken.accountId(), expiredAt);
-
-			case AccessTokenResult.SignatureMismatch() ->
-					getLogger().warn("{} Access Token signature is invalid", expectedAudience.name());
-
-			default -> getLogger().warn("{} Access Token is invalid", expectedAudience.name());
+		UUID accountId;
+		try {
+			accountId = UUID.fromString(subject);
+		} catch (IllegalArgumentException e) {
+			return new AccessTokenEvaluation.AuthenticationFailed();
 		}
 
-		return new AccessTokenEvaluation.AuthenticationFailed();
+		Account account = findAccountById(accountId).orElse(null);
+		if (account == null)
+			return new AccessTokenEvaluation.AuthenticationFailed();
+
+		if (!requiredScopes.stream().map(Scope::getWireValue).allMatch(token.getScopes()::contains))
+			return new AccessTokenEvaluation.InsufficientScope(requiredScopes);
+
+		return new AccessTokenEvaluation.Authenticated(account, expiresAt);
 	}
 
 	@NonNull
 	private Configuration getConfiguration() {
 		return this.configuration;
-	}
-
-	@NonNull
-	private PasswordManager getPasswordManager() {
-		return this.passwordManager;
 	}
 
 	@NonNull
@@ -273,10 +276,5 @@ public class AccountService {
 	@NonNull
 	private Strings getStrings() {
 		return this.strings;
-	}
-
-	@NonNull
-	private Logger getLogger() {
-		return this.logger;
 	}
 }

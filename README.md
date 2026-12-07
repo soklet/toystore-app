@@ -11,10 +11,10 @@ This local demo illustrates features you might use in a production backend with 
 
 Feature highlights include:
 
-* Authentication (PBKDF2 using HMAC-SHA512 for password hashing, Ed25519 keypair for digital signatures)
+* Argon2id password hashing, Ed25519-signed demo tokens, and MCP OAuth via [Revetsec](https://revetsec.com)
 * Role-based authorization
 * Dependency injection via [Google Guice](https://github.com/google/guice)
-* Relational database integration via [Pyranid](https://www.pyranid.com)
+* Relational database integration and [transaction outcomes](https://pyranid.com/docs/transactions#obtaining-a-transaction-outcome) via Pyranid
 * Context-awareness via [ScopedValue (JEP 506)](https://openjdk.org/jeps/506)
 * Internationalization via [Lokalized](https://www.lokalized.com) and the JDK
 * JSON requests/responses via [Gson](https://github.com/google/gson)
@@ -35,18 +35,20 @@ If you'd like fewer moving parts, [a single-file "barebones" example is also ava
 
 ### Build and Run
 
-First, clone the Git repository and set your working directory.
+This checkout uses Soklet 4.1.0 and Revetsec 1.1.0. Maven resolves the versions declared in [pom.xml](pom.xml).
+
+Clone the repository and enter its working directory.
 
 ```shell
-% git clone git@github.com:soklet/toystore-app.git
+% git clone https://github.com/soklet/toystore-app.git
 % cd toystore-app
 ```
 
 #### With Docker
 
-This is the easiest way to run the Toy Store App.  You don't need anything on your machine other than [Docker](https://www.docker.com).  The app will run in its own sandboxed Java 25 Docker Container.
+[Docker](https://www.docker.com) builds and runs the demo in a Java 25 container. Maven resolves Soklet and the demo's other dependencies inside the build container.
 
-[The Dockerfile is viewable here](https://github.com/soklet/toystore-app/blob/main/docker/Dockerfile) if you are curious about how it works.
+The [Dockerfile](docker/Dockerfile) uses the dependency versions from this checkout.
 
 The multi-stage Dockerfile illustrates container packaging. Keep the documented loopback-only port publication for this demo; replace its credentials and signing key and provide TLS before adapting it for an external deployment.
 
@@ -179,13 +181,14 @@ Here we demonstrate how a client might interact with the Toy Store App.
 
 #### Authenticate
 
-Given an email address and password, return account information and an authentication token (here, a [JWT](#jwt-handling)).
+Given an email address and password, return account information and a signed [JWT](https://www.soklet.com/docs/toystore-app#access-token-handling). Sign in again to replace tokens issued by an earlier build of this demo.
 
 We specify `Accept-Language` and `Time-Zone` headers so the server knows how to provide "friendly" localized descriptions in the unauthenticated response.
 
 ```shell
  % curl -i -X POST 'http://localhost:8080/accounts/authenticate' \
    -d '{"emailAddress": "admin@soklet.com", "password": "administrator-password"}' \
+   -H "Content-Type: application/json" \
    -H "Accept-Language: en-US" \
    -H "Time-Zone: America/New_York"
 HTTP/1.1 200 OK
@@ -217,10 +220,11 @@ Now that we have an authentication token, add a toy to our database.
 Because the server knows which account is making the request, the data in the response is formatted according to the account's preferred locale and timezone (here, `en-US` and `America/New_York`).
 
 ```shell
-# Note: price is a string instead of a JSON number (float)
-# to support exact arbitrary-precision decimals
+# The string preserves the exact decimal amount. Prices must fit the currency
+# precision (for example, JPY uses zero decimal places and KWD uses three).
 % curl -i -X POST 'http://localhost:8080/toys' \
   -d '{"name": "Test", "price": "1234.5", "currency": "GBP"}' \
+  -H "Content-Type: application/json" \
   -H "Authorization: Bearer eyJhbG...c76fxc"
 HTTP/1.1 200 OK
 Content-Length: 351
@@ -249,6 +253,7 @@ Let's purchase the toy that was just added.
 ```shell
  % curl -i -X POST 'http://localhost:8080/toys/9bd5ea4d-ebd1-47f7-a8b4-0531b8655e5d/purchase' \
   -d '{"creditCardNumber": "4111111111111111", "creditCardExpiration": "2028-03"}' \
+  -H "Content-Type: application/json" \
   -H "Authorization: Bearer eyJhbG...c76fxc"
 HTTP/1.1 200 OK
 Content-Length: 523
@@ -279,6 +284,7 @@ Unauthenticated requests use `Accept-Language` and `Time-Zone` headers; authenti
 ```shell
 % curl -i -X POST 'http://localhost:8080/toys' \
   -d '{"name": "Bola de futebol", "price": "50", "currency": "BRL"}' \
+  -H "Content-Type: application/json" \
   -H "Authorization: Bearer eyJhbG...c76fxc"
 HTTP/1.1 200 OK
 Content-Length: 362
@@ -305,6 +311,7 @@ Error messages are localized as well.  Here we supply a negative `price` and for
 ```shell
 % curl -i -X POST 'http://localhost:8080/toys' \
   -d '{"name": "Bola de futebol", "price": "-50"}' \
+  -H "Content-Type: application/json" \
   -H "Authorization: Bearer eyJhbG...c76fxc"
 HTTP/1.1 422 Unprocessable Content
 Content-Length: 261
@@ -340,11 +347,11 @@ This is different from Server-Sent Events: it is a single HTTP response on the r
 
 #### Server-Sent Events
 
-Clients can listen on `/toys/event-source` for toy-related Server-Sent Events.
+Clients can listen on `/toys/event-source` for toy-related Server-Sent Events. The demo broadcasts locally after committing each change. The [website guide](https://www.soklet.com/docs/toystore-app#postgre-sql-notifications-for-multiple-instances) covers using Pyranid's PostgreSQL notifications with multiple instances.
 
 Note that the standard Toy Store plumbing - authentication/authorization, transactions, etc. - automatically applies as you would expect for SSE Event Sources.
 
-Server-Sent Events, per spec, do not support custom headers, so we mint a short-lived SSE access token that is safe to pass to our _Event Source Method_ as a query parameter (this mitigates replay attacks that would be possible if we were to pass the long-lived Access Token instead).
+The browser's `EventSource` constructor offers no custom header option. The app issues a short-lived token with the `sse` audience, which the client passes as a query parameter only to the SSE handshake.
 
 First, we ask for a short-lived, cryptographically-signed SSE access token for the authenticated account:
 
@@ -363,7 +370,7 @@ Date: Sun, 09 Jun 2024 13:44:26 GMT
 
 In-browser, you'd use a standard JS [`Event Source`](https://html.spec.whatwg.org/multipage/server-sent-events.html#eventsource) to subscribe to Server-Sent Events.
 
-Here, we use `curl` to listen from the console without closing the request side of the connection:
+Use `curl -N` to display SSE frames as they arrive.
 
 ```shell
 % curl -i -N 'http://localhost:8081/toys/event-source?sse-access-token=eyJ...KDA'
@@ -372,7 +379,7 @@ HTTP/1.1 200 OK
 Content-Type: text/event-stream; charset=UTF-8
 Cache-Control: no-cache
 Cache-Control: no-transform
-Connection: keep-alive
+Connection: close
 X-Accel-Buffering: no
 Date: Fri, 12 Dec 2025 22:19:01 GMT
 
@@ -409,16 +416,37 @@ data: }
 
 #### Model Context Protocol (MCP)
 
-The Toy Store App also exposes a read-only MCP endpoint on port `8082` at `/mcp`.
+The read-only MCP endpoint is `http://127.0.0.1:8082/mcp`. MCP clients can sign in with OAuth. The manual token flow is useful for `curl` and clients configured with a bearer token.
 
-Like SSE, MCP uses its own short-lived audience-specific token instead of the long-lived API token. First, ask the HTTP API to mint one:
+##### Sign in with OAuth
+
+Use an OAuth-capable MCP client that supports a preconfigured public client ID.
+
+| Setting | Default |
+| --- | --- |
+| MCP resource URL | `http://127.0.0.1:8082/mcp` |
+| OAuth issuer | `http://127.0.0.1:8080` |
+| Public client ID | `toy-store-mcp` |
+| Scope | `mcp:read` |
+| PKCE method | `S256` |
+| Redirect URI | `http://127.0.0.1:<client-port>/oauth/callback` |
+
+Connect using the numeric loopback MCP URL. The initial `401` challenge points the client to protected-resource metadata, which identifies the issuer. Sign in with a demo account in the browser and approve `mcp:read`. The client exchanges the authorization code, sends the access token with MCP requests, and can refresh it through the issuer's token endpoint.
+
+The client chooses its loopback callback port. To configure different public URLs, set `TOYSTORE_OAUTH_ISSUER` to the HTTP API origin and `TOYSTORE_OAUTH_RESOURCE` to the exact MCP URL ending in `/mcp`. For example, with the HTTP port published on `18080`, set `TOYSTORE_OAUTH_ISSUER=http://127.0.0.1:18080`. For a custom MCP host, include its hostname or IP address without a port in `TOYSTORE_MCP_ALLOWED_HOSTS`. Set `TOYSTORE_OAUTH_REDIRECT_URI` if the client uses a different registered callback. Configure listener binds and Docker port publication separately.
+
+The issuer holds grants in memory and generates fresh signing and sealing keys at startup. Authorize again after a restart.
+
+##### Mint a bearer token manually
+
+Ask the HTTP API to mint a short-lived MCP token for use in a manual request.
 
 To reproduce the Brazilian Portuguese call below, first authenticate as
 `customer@soklet.com` with `customer-password` and use that API token here.
 Reusing the earlier administrator token produces English tool data.
 
 ```shell
-% curl -i -X POST 'http://localhost:8080/accounts/mcp-access-token' \
+% curl -i -X POST 'http://127.0.0.1:8080/accounts/mcp-access-token' \
   -H "Authorization: Bearer eyJhbG...c76fxc"
 HTTP/1.1 200 OK
 Content-Type: application/json;charset=UTF-8
@@ -428,14 +456,23 @@ Content-Type: application/json;charset=UTF-8
 }
 ```
 
-MCP requests are stateless. There is no initialization handshake or
-`MCP-Session-Id`; send the MCP bearer token and protocol metadata on every
-request. For example, call `list_toys` using an MCP token minted for the
-Brazilian Portuguese customer account. Tool data follows the authenticated
-account's locale; `Accept-Language` controls localizable MCP catalog metadata:
+The same `/mcp` endpoint serves November 2025 and July 2026. Both require a
+current MCP bearer token for each request.
+
+- A `2025-11-25` client sends `initialize`, retains the response's
+  `Mcp-Session-Id`, and sends `notifications/initialized`. Subsequent
+  requests carry the session ID and `MCP-Protocol-Version: 2025-11-25`.
+  Sessions belong to the authenticated account. The client can close its
+  session with an authenticated HTTP `DELETE /mcp`.
+- A `2026-07-28` client sends its protocol version and capabilities on
+  each request and can immediately call `server/discover` or a catalog method.
+
+This July example calls `list_toys` using a token minted for the Brazilian
+Portuguese customer account. Tool data follows the authenticated account's
+locale. `Accept-Language` controls localizable MCP catalog metadata.
 
 ```shell
-% curl -X POST 'http://localhost:8082/mcp' \
+% curl -X POST 'http://127.0.0.1:8082/mcp' \
   -H "Authorization: Bearer eyJ...mcp" \
   -H "Content-Type: application/json; charset=UTF-8" \
   -H "Accept: application/json, text/event-stream" \
@@ -467,22 +504,34 @@ The MCP surface is intentionally narrow:
 * `list_toys`
 * `get_toy`
 * `show_toy_catalog`, with a catalog App for compatible hosts and readable text fallback
-* `resources/list`
-* `resources/read` for `toystore://toys/{toyId}`
+* `resources/list` for concrete toy URIs and `resources/templates/list` for the `toystore://toys/{toyId}` template
+* `resources/read` for a concrete URI such as `toystore://toys/<toy UUID>`
 * `resources/read` for the static App at `ui://toystore/catalog-v1`
-* `skills/list` and `skills/get` for the authored `toy-catalog-guide`
-* `resources/read` for the guide's `SKILL.md` and supporting field reference
+* July 2026 `skills/list` and `skills/get` for the authored `toy-catalog-guide`
+* July 2026 `resources/read` for the guide's `SKILL.md` and supporting field reference
 
 ##### Read-only catalog App
 
 Call `show_toy_catalog` to browse the catalog in a compatible MCP Apps host. It
-accepts the same optional `query` toy-name prefix as `list_toys` and delegates to
-that existing business path. The ordinary result includes all matching toys in
+accepts the same optional `query` toy-name prefix as `list_toys` and `GET /toys`.
+Prefix matching ignores case and treats `%` and `_` as literal characters.
+The ordinary result includes all matching toys in
 `structuredContent` and readable text containing a localized count, each toy's
 name, localized price, and currency code. Clients without Apps support keep this
 text and structured result; they do not need to render a UI.
 
-An Apps-capable client advertises this capability on **each** request:
+For searches with more than 2,000 matches, the App displays the first 2,000
+and reports the total. Use a more specific prefix to narrow the list.
+
+A November Apps host includes this capability during `initialize` in
+`params.capabilities`:
+
+```json
+{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}
+```
+
+A July Apps host advertises the same MIME type on each request in
+`params._meta`.
 
 ```json
 {
@@ -496,13 +545,16 @@ An Apps-capable client advertises this capability on **each** request:
 }
 ```
 
-Place it beside `io.modelcontextprotocol/protocolVersion` in `params._meta`, as in
-the earlier tool-call example; use `show_toy_catalog` for both `MCP-Name` and
-`params.name`. Optional filtering uses `"arguments":{"query":"Catalog"}`.
+In the July example, place the capability beside
+`io.modelcontextprotocol/protocolVersion` and use `show_toy_catalog` for both
+`MCP-Name` and `params.name`. On either revision, optional filtering uses
+`"arguments":{"query":"Catalog"}`.
 The tool's `tools/list` descriptor then carries
 `_meta.ui.resourceUri = "ui://toystore/catalog-v1"`. The custom `resources/list`
 handler includes that exact resource only for Apps-capable requests, alongside
-the existing live toy descriptors. Skills files remain in the separate Skills
+the existing live toy descriptors. Toy Store returns a single page. Omit
+`params.cursor` when listing resources. Supplying a cursor returns JSON-RPC
+error `-32602` (invalid parameters). Skills files remain in the separate Skills
 catalog. Capabilities select presentation, not authorization: an authenticated
 caller can still directly read the exact UI URI without first listing it.
 
@@ -535,11 +587,12 @@ origins, with same-origin-only base URIs and a preferred border. The host must
 enforce the sandbox and policy; these are not browser protections implemented by
 the Java server.
 
-The example requires a host supporting both this stateless `2026-07-28` endpoint
-and the MCP Apps bridge. Server simulator and local bridge tests do not qualify
-any specific real host; known host compatibility limitations still apply. See
-the [MCP Apps guide](https://www.soklet.com/docs/mcp-apps) for the integration
-contract and compatibility boundary.
+The interactive view requires an Apps host supporting the bridge and either
+`2025-11-25` sessions or stateless `2026-07-28` requests. To try the
+November flow in MCPJam Inspector 2.3.0, connect to `http://127.0.0.1:8082/mcp`
+with the short-lived MCP bearer, open App Builder and run `show_toy_catalog`.
+Add a toy through the HTTP API and click **Refresh** inside the catalog to see
+the new row. [MCP Apps host compatibility](https://www.soklet.com/docs/mcp-apps#host-compatibility)
 
 ##### Catalog guidance Skill
 
@@ -571,7 +624,7 @@ A Skills-aware client advertises the extension on each request. Using an MCP
 token minted above, list the available guide:
 
 ```shell
-% curl -X POST 'http://localhost:8082/mcp' \
+% curl -X POST 'http://127.0.0.1:8082/mcp' \
   -H "Authorization: Bearer eyJ...mcp" \
   -H "Content-Type: application/json; charset=UTF-8" \
   -H "Accept: application/json, text/event-stream" \
@@ -602,7 +655,7 @@ previous unversioned Skill URI is no longer registered.
 Read the actual Markdown through the ordinary resource-read operation:
 
 ```shell
-% curl -X POST 'http://localhost:8082/mcp' \
+% curl -X POST 'http://127.0.0.1:8082/mcp' \
   -H "Authorization: Bearer eyJ...mcp" \
   -H "Content-Type: application/json; charset=UTF-8" \
   -H "Accept: application/json, text/event-stream" \

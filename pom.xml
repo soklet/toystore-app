@@ -12,7 +12,8 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Release validation overrides this without editing the checkout. -->
-        <soklet.version>4.0.0</soklet.version>
+        <soklet.version>4.1.0</soklet.version>
+        <revetsec.version>1.1.0</revetsec.version>
         <!-- The Docker smoke procedure overrides this with a fresh report directory. -->
         <surefire.reportsDirectory>${project.build.directory}/surefire-reports</surefire.reportsDirectory>
     </properties>
@@ -55,6 +56,18 @@
             <version>${soklet.version}</version>
         </dependency>
 
+        <!-- Revetsec for password hashing and access tokens -->
+        <dependency>
+            <groupId>com.revetsec</groupId>
+            <artifactId>revetsec</artifactId>
+            <version>${revetsec.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.revetsec</groupId>
+            <artifactId>revetsec-soklet</artifactId>
+            <version>${revetsec.version}</version>
+        </dependency>
+
         <!-- Guice for dependency injection -->
         <dependency>
             <groupId>com.google.inject</groupId>
@@ -85,7 +98,7 @@
         <dependency>
             <groupId>com.pyranid</groupId>
             <artifactId>pyranid</artifactId>
-            <version>4.7.0</version>
+            <version>4.9.0</version>
         </dependency>
 
         <!-- Lokalized for text localization -->

@@ -14,9 +14,9 @@ ENV PATH="${PATH}:/opt/apache-maven-${MAVEN_VERSION}/bin"
 
 WORKDIR /app
 COPY pom.xml .
-RUN mvn dependency:go-offline -B
+RUN mvn -B dependency:go-offline
 COPY src/main src/main
-RUN mvn compile && mvn dependency:copy-dependencies
+RUN mvn -B compile dependency:copy-dependencies
 
 # Runtime stage
 FROM amazoncorretto:25

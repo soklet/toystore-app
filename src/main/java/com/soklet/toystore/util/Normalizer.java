@@ -20,6 +20,7 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.util.Currency;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -52,6 +53,13 @@ public final class Normalizer {
 	@Nullable
 	public static String trimAggressivelyToNull(@Nullable String string) {
 		return trimAggressively(string).orElse(null);
+	}
+
+	/** Fraction digits retained in Toy Store prices and purchase amounts. */
+	public static int priceFractionDigits(@NonNull Currency currency) {
+		int digits = currency.getDefaultFractionDigits();
+		// The demo keeps two places for units without a defined minor unit, and stores up to four.
+		return digits < 0 ? 2 : Math.min(digits, 4);
 	}
 
 	private Normalizer() {

@@ -32,6 +32,7 @@ import java.time.format.FormatStyle;
 import java.util.Currency;
 import java.util.Locale;
 
+import static com.soklet.toystore.util.Normalizer.priceFractionDigits;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -283,6 +284,9 @@ public class Formatter {
 		return (NumberFormat) CURRENCY_FORMATTERS_BY_CONFIG.get(currencyFormatterConfig, (cfc) -> {
 			NumberFormat currencyFormatter = NumberFormat.getCurrencyInstance(cfc.locale());
 			currencyFormatter.setCurrency(cfc.currency());
+			int fractionDigits = priceFractionDigits(cfc.currency());
+			currencyFormatter.setMinimumFractionDigits(fractionDigits);
+			currencyFormatter.setMaximumFractionDigits(fractionDigits);
 
 			if (cfc.minimumIntegerDigits() != null)
 				currencyFormatter.setMinimumIntegerDigits(cfc.minimumIntegerDigits());

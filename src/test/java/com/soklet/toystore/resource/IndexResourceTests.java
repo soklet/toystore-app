@@ -24,12 +24,15 @@ import com.soklet.MarshaledResponse;
 import com.soklet.MarshaledResponseBody;
 import com.soklet.Request;
 import com.soklet.SokletSimulator;
+import com.soklet.SseRequestResult;
 import com.soklet.toystore.App;
 import com.soklet.toystore.Configuration;
 import com.soklet.toystore.CurrentContext;
 import com.soklet.toystore.model.api.request.AccountAuthenticateRequest;
-import com.soklet.toystore.model.auth.AccessToken;
+import com.soklet.toystore.model.auth.AccessTokens.Audience;
+import com.soklet.toystore.model.auth.AccessTokens.Scope;
 import com.soklet.toystore.service.AccountService;
+import com.soklet.toystore.service.AccountService.AuthenticatedAccount;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
@@ -38,13 +41,17 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.Set;
+
+import static com.soklet.toystore.TestMarshaledResponses.responseBodyAsString;
 
 /**
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
@@ -61,10 +68,15 @@ public class IndexResourceTests {
 	}
 
 	@Test
-	public void metricsRequireAdministrator() {
+	public void bearerDenialsDistinguishCredentialsScopesAndRoles() {
 		App app = new App(new Configuration("local"));
-		String customerToken = apiToken(app, "customer@soklet.com", "customer-password");
-		String adminToken = apiToken(app, "admin@soklet.com", "administrator-password");
+		String customerToken = authenticate(app, "customer@soklet.com", "customer-password").accessToken();
+		AuthenticatedAccount admin = authenticate(app, "admin@soklet.com", "administrator-password");
+		AccountService accountService = app.getInjector().getInstance(AccountService.class);
+		String readOnlyToken = accountService.issueAccessToken(admin.account(), Duration.ofMinutes(1),
+				Audience.API, Set.of(Scope.API_READ));
+		String writeOnlyToken = accountService.issueAccessToken(admin.account(), Duration.ofMinutes(1),
+				Audience.API, Set.of(Scope.API_WRITE));
 		Logger lifecycleLogger = (Logger) LoggerFactory.getLogger("com.soklet.toystore.LifecycleObserver");
 		ListAppender<ILoggingEvent> events = new ListAppender<>();
 		events.start();
@@ -72,23 +84,62 @@ public class IndexResourceTests {
 
 		try {
 			SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
-				Assertions.assertEquals(401, simulator.performHttpRequest(
+				for (Request unauthorized : List.of(
 						Request.withPath(HttpMethod.GET, "/metrics")
-								.queryParameters(Map.of("sse-access-token", List.of("secret-sentinel"))).build())
-						.getMarshaledResponse().getStatusCode());
-				Assertions.assertEquals(401, simulator.performHttpRequest(
+								.queryParameters(Map.of("sse-access-token", List.of("secret-sentinel"))).build(),
 						Request.withPath(HttpMethod.GET, "/metrics")
-								.headers(Map.of("Authorization", List.of("Bearer invalid-token"))).build())
-						.getMarshaledResponse().getStatusCode());
-				Assertions.assertEquals(403, simulator.performHttpRequest(
+								.headers(Map.of("Authorization", List.of("Bearer invalid-token"))).build())) {
+					MarshaledResponse response = simulator.performHttpRequest(unauthorized).getMarshaledResponse();
+					Assertions.assertEquals(401, response.getStatusCode());
+					Assertions.assertEquals(List.of("Bearer"), response.getHeaders().get("WWW-Authenticate"));
+				}
+
+				MarshaledResponse scopeDeniedOnRead = simulator.performHttpRequest(
+						Request.withPath(HttpMethod.GET, "/metrics")
+								.headers(Map.of("Authorization", List.of("Bearer " + writeOnlyToken))).build())
+						.getMarshaledResponse();
+				Assertions.assertEquals(403, scopeDeniedOnRead.getStatusCode());
+				Assertions.assertEquals(List.of("Bearer error=\"insufficient_scope\", scope=\"api:read\""),
+						scopeDeniedOnRead.getHeaders().get("WWW-Authenticate"));
+
+				MarshaledResponse scopeDeniedOnWrite = simulator.performHttpRequest(
+						Request.withPath(HttpMethod.POST, "/accounts/mcp-access-token")
+								.headers(Map.of("Authorization", List.of("Bearer " + readOnlyToken))).build())
+						.getMarshaledResponse();
+				Assertions.assertEquals(403, scopeDeniedOnWrite.getStatusCode());
+				Assertions.assertEquals(List.of("Bearer error=\"insufficient_scope\", scope=\"api:write\""),
+						scopeDeniedOnWrite.getHeaders().get("WWW-Authenticate"));
+
+				MarshaledResponse roleDenied = simulator.performHttpRequest(
 						Request.withPath(HttpMethod.GET, "/metrics")
 								.headers(Map.of("Authorization", List.of("Bearer " + customerToken))).build())
-						.getMarshaledResponse().getStatusCode());
+						.getMarshaledResponse();
+				Assertions.assertEquals(403, roleDenied.getStatusCode());
+				Assertions.assertFalse(roleDenied.getHeaders().containsKey("WWW-Authenticate"));
+
 				int authorizedStatus = simulator.performHttpRequest(
 						Request.withPath(HttpMethod.GET, "/metrics")
-								.headers(Map.of("Authorization", List.of("Bearer " + adminToken))).build())
+								.headers(Map.of("Authorization", List.of("Bearer " + readOnlyToken))).build())
 						.getMarshaledResponse().getStatusCode();
 				Assertions.assertTrue(authorizedStatus == 200 || authorizedStatus == 204);
+
+				Request publicRequest = Request.withPath(HttpMethod.POST, "/accounts/authenticate")
+						.headers(Map.of("Accept-Language", List.of("de-DE")))
+						.body("{}".getBytes(StandardCharsets.UTF_8)).build();
+				MarshaledResponse anonymous = simulator.performHttpRequest(publicRequest).getMarshaledResponse();
+				MarshaledResponse optionalCredential = simulator.performHttpRequest(publicRequest.copy()
+						.headers(Map.of("Accept-Language", List.of("de-DE"),
+								"Authorization", List.of("Bearer " + readOnlyToken))).finish()).getMarshaledResponse();
+				Assertions.assertEquals(422, anonymous.getStatusCode());
+				Assertions.assertEquals(anonymous.getStatusCode(), optionalCredential.getStatusCode());
+				Assertions.assertEquals(responseBodyAsString(anonymous), responseBodyAsString(optionalCredential));
+				Assertions.assertFalse(optionalCredential.getHeaders().containsKey("WWW-Authenticate"));
+
+				SseRequestResult.RequestFailed sseFailure = Assertions.assertInstanceOf(SseRequestResult.RequestFailed.class,
+						simulator.performSseRequest(Request.withPath(HttpMethod.GET, "/toys/event-source").build()));
+				MarshaledResponse sseResponse = sseFailure.getHttpRequestResult().getMarshaledResponse();
+				Assertions.assertEquals(401, sseResponse.getStatusCode());
+				Assertions.assertFalse(sseResponse.getHeaders().containsKey("WWW-Authenticate"));
 			});
 		} finally {
 			lifecycleLogger.detachAppender(events);
@@ -100,18 +151,16 @@ public class IndexResourceTests {
 		Assertions.assertFalse(events.list.stream().anyMatch(event ->
 				event.getThrowableProxy() != null
 					&& (event.getThrowableProxy().getClassName().contains("AuthenticationException")
-					|| event.getThrowableProxy().getClassName().contains("AuthorizationException"))));
+						|| event.getThrowableProxy().getClassName().contains("AuthorizationException")
+						|| event.getThrowableProxy().getClassName().contains("InsufficientApiScopeException"))));
 		Assertions.assertTrue(events.list.stream().noneMatch(event ->
 				event.getFormattedMessage().contains("secret-sentinel")));
 	}
 
-	private String apiToken(App app, String emailAddress, String password) {
+	private AuthenticatedAccount authenticate(App app, String emailAddress, String password) {
 		AccountService accountService = app.getInjector().getInstance(AccountService.class);
-		AtomicReference<AccessToken> token = new AtomicReference<>();
-		CurrentContext.with(Locale.US, ZoneId.of("UTC")).build().run(() ->
-				token.set(accountService.authenticateAccount(
-						new AccountAuthenticateRequest(emailAddress, password))));
-		return token.get().toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+		return CurrentContext.with(Locale.US, ZoneId.of("UTC")).build().run(() ->
+				accountService.authenticateAccount(new AccountAuthenticateRequest(emailAddress, password)));
 	}
 
 	@Test

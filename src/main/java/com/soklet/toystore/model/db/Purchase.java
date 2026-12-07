@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.util.Currency;
 import java.util.UUID;
 
+import static com.soklet.toystore.util.Normalizer.priceFractionDigits;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -46,6 +47,7 @@ public record Purchase(
 		requireNonNull(toyId);
 		requireNonNull(price);
 		requireNonNull(currency);
+		price = price.setScale(priceFractionDigits(currency));
 		requireNonNull(creditCardTransactionId);
 		requireNonNull(createdAt);
 	}

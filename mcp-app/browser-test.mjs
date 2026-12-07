@@ -148,6 +148,9 @@ try {
     (await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId)).data, 'base64'));
   // Deliberately omit allow-forms from the iframe sandbox: filtering must use
   // the bridge without relying on native HTML form submission permissions.
+  assert.equal(await evaluate(node('catalog-query') + ".dispatchEvent(new KeyboardEvent('keydown', "
+    + "{ key: 'Enter', isComposing: true, cancelable: true, bubbles: true }))"), true);
+  assert.equal(await evaluate(state), 'ready');
   await evaluate(node('catalog-query') + ".value = 'Comète'; " + node('catalog-refresh') + '.click()');
   await wait("window.catalogTest.state.calls.length === 1 && " + state + " === 'ready'");
   assert.deepEqual(await evaluate('window.catalogTest.state.calls[0]'),

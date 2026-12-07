@@ -3,8 +3,13 @@
 This read-only MCP App displays `show_toy_catalog` results and calls the existing
 `list_toys` tool to refresh or filter by name prefix. The host uses its authorized
 MCP connection; the page does not receive or store a bearer token. Catalog strings
-are rendered as text, and errors or connection/context changes clear previous
-results. Clients without Apps support can use the tool's readable text result.
+are rendered as text. A failed connection or tool call, an invalid result,
+cancellation, or a changed viewing context clears previous results. The App
+ignores replies addressed to another bridge in the same frame. Clients without Apps support can use the tool's readable text result.
+
+The App accepts the tool's full search prefix. For more than 2,000 matches,
+it displays the first 2,000 toys in the order returned and gives the visible
+and total counts in the result's language. A more specific prefix narrows the list.
 
 ## Language selection
 
@@ -44,9 +49,9 @@ native bundler. Other generation platforms need matching native
 binding pins; this restriction does not apply to serving the generated HTML.
 
 The pinned manifests are Soklet core's
-[`verification/interoperability/inspector/package.json`](https://github.com/soklet/soklet/blob/main/verification/interoperability/inspector/package.json)
+[`verification/interoperability/inspector/package.json`](https://github.com/soklet/soklet/blob/44109f5cc9881936207f6ce2510d706bebceae05/verification/interoperability/inspector/package.json)
 and neighboring
-[`package-lock.json`](https://github.com/soklet/soklet/blob/main/verification/interoperability/inspector/package-lock.json).
+[`package-lock.json`](https://github.com/soklet/soklet/blob/44109f5cc9881936207f6ce2510d706bebceae05/verification/interoperability/inspector/package-lock.json).
 Copy those two files into a separate dependency directory and install with
 `npm ci --ignore-scripts --no-audit --no-fund`, using a fresh npm cache and explicit
 user/global npm configuration. The catalog generator reuses that locked toolchain.
@@ -80,5 +85,11 @@ It checks desktop/mobile layout, refresh/filter requests, hostile-text rendering
 language selection, and clearing stale results. It saves screenshots and test
 results, uses a fresh temporary browser profile, and requires local loopback
 sockets. It uses synthetic data instead of saved accounts or a running Toy Store
-instance. Test real host compatibility, sandbox/CSP enforcement, authentication,
-and deployment separately.
+instance.
+
+The live Toy Store was also verified with MCPJam Inspector 2.3.0 App Builder
+in Chrome 158 over session-enabled MCP `2025-11-25`. The host used a Toy
+Store-issued MCP Bearer token, called `show_toy_catalog`, and read
+`ui://toystore/catalog-v1`. After a toy was added through the HTTP API,
+clicking **Refresh** in the iframe called `list_toys` on the same authenticated
+session and displayed the new row.

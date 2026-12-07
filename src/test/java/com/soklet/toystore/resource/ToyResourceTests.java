@@ -20,12 +20,17 @@ import com.google.gson.Gson;
 import com.google.inject.AbstractModule;
 import com.google.inject.Provides;
 import com.google.inject.Provider;
+import com.google.inject.matcher.Matchers;
 import com.pyranid.Database;
 import com.pyranid.TransactionResult;
 import com.google.inject.Singleton;
 import com.soklet.HttpMethod;
 import com.soklet.MarshaledResponse;
 import com.soklet.Request;
+import com.soklet.ResourceMethod;
+import com.soklet.ResourcePathDeclaration;
+import com.soklet.Response;
+import com.soklet.SokletConfig;
 import com.soklet.Simulator;
 import com.soklet.SokletSimulator;
 import com.soklet.SseEvent;
@@ -33,6 +38,7 @@ import com.soklet.SseRequestResult;
 import com.soklet.SseRequestResult.HandshakeAccepted;
 import com.soklet.SseRequestResult.HandshakeRejected;
 import com.soklet.SseRequestResult.RequestFailed;
+import com.soklet.SseRequestResult.TerminatedDuringEstablishment;
 import com.soklet.toystore.App;
 import com.soklet.toystore.Configuration;
 import com.soklet.toystore.CurrentContext;
@@ -47,7 +53,6 @@ import com.soklet.toystore.model.db.Purchase;
 import com.soklet.toystore.model.api.response.ToyResponse;
 import com.soklet.toystore.model.api.response.ToyResponse.ToyResponseHolder;
 import com.soklet.toystore.model.api.response.ToyResponse.ToysResponseHolder;
-import com.soklet.toystore.model.auth.AccessToken;
 import com.soklet.toystore.resource.AccountResource.SseAccessTokenResponseHolder;
 import com.soklet.toystore.service.AccountService;
 import com.soklet.toystore.service.ToyService;
@@ -62,7 +67,6 @@ import org.junit.jupiter.api.Timeout;
 import javax.annotation.concurrent.ThreadSafe;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
-import java.security.PrivateKey;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Currency;
@@ -72,7 +76,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -87,7 +93,7 @@ import static java.util.Objects.requireNonNull;
 public class ToyResourceTests {
 	@Test
 	@Timeout(60)
-	public void failedResponseAfterPurchaseWriteRollsBackAndDoesNotBroadcast() {
+	public void purchaseResponseFollowsTheDatabaseOutcome() {
 		AtomicBoolean failNextResponse = new AtomicBoolean(true);
 		AtomicInteger rowsSeenBeforeFailure = new AtomicInteger();
 		List<TransactionResult> transactionResults = new ArrayList<>();
@@ -104,6 +110,12 @@ public class ToyResourceTests {
 								.addPostTransactionOperation(transactionResults::add);
 						throw new IllegalStateException("Test response failure after the purchase write");
 					}
+					// The same factory formats the SSE event after the transaction ends.
+					database.currentTransaction().ifPresent(transaction ->
+							transaction.addPostTransactionOperation(result -> {
+								transactionResults.add(result);
+								throw new IllegalStateException("Test failure in a post-commit operation");
+							}));
 					return new PurchaseResponse(currentContext, formatter, purchase);
 				};
 			}
@@ -112,11 +124,9 @@ public class ToyResourceTests {
 		Database database = app.getInjector().getInstance(Database.class);
 		List<SseEvent> events = new ArrayList<>();
 		SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
-			PrivateKey privateKey = app.getConfiguration().getKeyPair().getPrivate();
-			AccessToken accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			String token = accessToken.toStringRepresentation(privateKey);
-			AccessToken sseToken = acquireSseAccessToken(simulator, gson, token);
-			performSseHandshake(simulator, sseToken.toStringRepresentation(privateKey), Map.of())
+			String token = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
+			String sseToken = acquireSseAccessToken(simulator, gson, token);
+			performSseHandshake(simulator, sseToken, Map.of())
 					.registerEventConsumer(events::add);
 			ToyResponseHolder toy = createToy(simulator, gson, token, "Rollback toy",
 					BigDecimal.ONE, Currency.getInstance("USD"));
@@ -134,6 +144,7 @@ public class ToyResourceTests {
 					() -> Assertions.assertTrue(events.isEmpty(), "A rolled-back purchase must not emit its post-commit SSE event"));
 			MarshaledResponse succeeded = simulator.performHttpRequest(purchase).getMarshaledResponse();
 			Assertions.assertEquals(200, succeeded.getStatusCode());
+			Assertions.assertEquals(List.of(TransactionResult.ROLLED_BACK, TransactionResult.COMMITTED), transactionResults);
 			Assertions.assertEquals(1, database.query("SELECT * FROM purchase").fetchList(Purchase.class).size());
 			Assertions.assertEquals(1, events.size());
 			Assertions.assertEquals("toy-purchased", events.getFirst().getEvent().orElseThrow());
@@ -145,8 +156,8 @@ public class ToyResourceTests {
 		App app = new App(new Configuration("local"));
 		Gson gson = app.getInjector().getInstance(Gson.class);
 		SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
-			AccessToken token = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			var headers = Map.of("Authorization", List.of("Bearer " + token.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate())));
+			String token = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
+			var headers = Map.of("Authorization", List.of("Bearer " + token));
 			for (ToyCreateRequest invalid : List.of(
 					new ToyCreateRequest(" \u00a0", BigDecimal.ONE, Currency.getInstance("USD")),
 					new ToyCreateRequest("x".repeat(257), BigDecimal.ONE, Currency.getInstance("USD")),
@@ -158,7 +169,7 @@ public class ToyResourceTests {
 			var response = simulator.performHttpRequest(Request.withPath(HttpMethod.POST, "/toys/00000000-0000-0000-0000-000000000001/purchase")
 					.headers(headers).body("{\"creditCardExpiration\":\"invalid\"}".getBytes(StandardCharsets.UTF_8)).build()).getMarshaledResponse();
 			Assertions.assertEquals(400, response.getStatusCode());
-			var toy = createToy(simulator, gson, token.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate()),
+			var toy = createToy(simulator, gson, token,
 					"Purchased toy", BigDecimal.ONE, Currency.getInstance("USD")).toy();
 			String purchaseJson = "{\"creditCardNumber\":\"4111111111111111\",\"creditCardExpiration\":\"2099-12\"}";
 			var purchased = simulator.performHttpRequest(Request.withPath(HttpMethod.POST, "/toys/" + toy.getToyId() + "/purchase")
@@ -171,18 +182,84 @@ public class ToyResourceTests {
 	}
 
 	@Test
+	public void jsonMarshalerReplacesAnExistingContentTypeOfAnyCase() throws Exception {
+		App app = new App(new Configuration("local"));
+		var marshaler = app.getInjector().getInstance(SokletConfig.class).getResponseMarshaler();
+		var method = ResourceMethod.fromComponents(HttpMethod.GET, ResourcePathDeclaration.fromPath("/toys"),
+				ToyResource.class.getMethod("findToys", String.class), false);
+		Response response = Response.withStatusCode(201)
+				.headers(Map.of("content-type", List.of("text/plain"), "X-Values", List.of("first", "second")))
+				.body(Map.of("name", "Toy")).build();
+		var marshaled = marshaler.forResourceMethod(Request.withPath(HttpMethod.GET, "/toys").build(), response, method);
+
+		Assertions.assertEquals(List.of("application/json;charset=UTF-8"), marshaled.getHeaders().get("Content-Type"));
+		Assertions.assertEquals(List.of("first", "second"), marshaled.getHeaders().get("X-Values"));
+		Assertions.assertEquals(201, marshaled.getStatusCode());
+		Assertions.assertEquals(Map.of("name", "Toy"), app.getInjector().getInstance(Gson.class)
+				.fromJson(responseBodyAsString(marshaled), Map.class));
+	}
+
+	@Test
+	public void toyAndPurchasePricesRespectCurrencyMinorUnits() {
+		App app = new App(new Configuration("local"));
+		Gson gson = app.getInjector().getInstance(Gson.class);
+		SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
+			String token = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
+			var headers = Map.of("Authorization", List.of("Bearer " + token), "Accept-Language", List.of("en-US"));
+			var toy = createToy(simulator, gson, token, "Kuwaiti toy", new BigDecimal("1.2340"), Currency.getInstance("KWD")).toy();
+			Assertions.assertEquals(new BigDecimal("1.234"), toy.getPrice());
+			Assertions.assertTrue(toy.getPriceDescription().endsWith("1.234"), toy.getPriceDescription());
+
+			String path = "/toys/" + toy.getToyId();
+			var purchase = simulator.performHttpRequest(Request.withPath(HttpMethod.POST, path + "/purchase")
+					.headers(headers).body(gson.toJson(Map.of("creditCardNumber", "4111111111111111",
+							"creditCardExpiration", "2099-12")).getBytes(StandardCharsets.UTF_8)).build()).getMarshaledResponse();
+			Assertions.assertEquals(200, purchase.getStatusCode());
+			var purchased = gson.fromJson(responseBodyAsString(purchase), PurchaseResponseHolder.class).purchase();
+			Assertions.assertEquals(toy.getPrice(), purchased.getPrice());
+			Assertions.assertEquals(toy.getPriceDescription(), purchased.getPriceDescription());
+
+			var update = new ToyUpdateRequest(null, toy.getName(), new BigDecimal("1.2345"), Currency.getInstance("CLF"));
+			var updated = simulator.performHttpRequest(Request.withPath(HttpMethod.PUT, path).headers(headers)
+					.body(gson.toJson(update).getBytes(StandardCharsets.UTF_8)).build()).getMarshaledResponse();
+			Assertions.assertEquals(200, updated.getStatusCode());
+			var chileanToy = gson.fromJson(responseBodyAsString(updated), ToyResponseHolder.class).toy();
+			Assertions.assertEquals(new BigDecimal("1.2345"), chileanToy.getPrice());
+			Assertions.assertTrue(chileanToy.getPriceDescription().endsWith("1.2345"), chileanToy.getPriceDescription());
+
+			var invalidCreate = new ToyCreateRequest("Invalid USD price", new BigDecimal("0.005"), Currency.getInstance("USD"));
+			var invalidUpdate = new ToyUpdateRequest(null, toy.getName(), new BigDecimal("1.5"), Currency.getInstance("JPY"));
+			for (Request invalid : List.of(
+					Request.withPath(HttpMethod.POST, "/toys").headers(headers)
+							.body(gson.toJson(invalidCreate).getBytes(StandardCharsets.UTF_8)).build(),
+					Request.withPath(HttpMethod.PUT, path).headers(headers)
+							.body(gson.toJson(invalidUpdate).getBytes(StandardCharsets.UTF_8)).build())) {
+				var rejected = simulator.performHttpRequest(invalid).getMarshaledResponse();
+				Assertions.assertEquals(422, rejected.getStatusCode());
+				Assertions.assertTrue(gson.fromJson(responseBodyAsString(rejected), ErrorResponse.class).getFieldErrors().containsKey("price"));
+			}
+			var persisted = app.getInjector().getInstance(ToyService.class).findToyById(toy.getToyId()).orElseThrow();
+			Assertions.assertEquals(chileanToy.getPrice(), persisted.price());
+			Assertions.assertEquals("CLF", persisted.currency().getCurrencyCode());
+
+			var japaneseToy = createToy(simulator, gson, token, "Japanese toy", new BigDecimal("20.00"), Currency.getInstance("JPY")).toy();
+			Assertions.assertEquals(new BigDecimal("20"), japaneseToy.getPrice());
+			Assertions.assertTrue(japaneseToy.getPriceDescription().endsWith("20"), japaneseToy.getPriceDescription());
+		});
+	}
+
+	@Test
 	public void testCreateToy() {
 		App app = new App(new Configuration("local"));
 		Gson gson = app.getInjector().getInstance(Gson.class);
 
 		SokletSimulator.run(app.createSimulatorConfig(), (simulator -> {
 			// Get an auth token so we can provide to API calls
-			AccessToken accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			String accessTokenAsString = accessToken.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+			String accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
 			Request malformedAuthorizationRequest = Request.withPath(
 					HttpMethod.GET, "/toys/export.ndjson")
 					.headers(Map.of("Authorization",
-							List.of("Bearer" + accessTokenAsString)))
+							List.of("Bearer" + accessToken)))
 					.build();
 			MarshaledResponse malformedAuthorizationResponse = simulator
 					.performHttpRequest(malformedAuthorizationRequest)
@@ -199,7 +276,7 @@ public class ToyResourceTests {
 			String requestBodyJson = gson.toJson(new ToyCreateRequest(name, price, currency));
 
 			Request request = Request.withPath(HttpMethod.POST, "/toys")
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(requestBodyJson.getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -217,7 +294,7 @@ public class ToyResourceTests {
 
 			// Try to create the same toy again and verify that the backend prevents it
 			request = Request.withPath(HttpMethod.POST, "/toys")
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(requestBodyJson.getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -234,23 +311,45 @@ public class ToyResourceTests {
 	}
 
 	@Test
+	public void testSearchToysByLiteralCaseInsensitivePrefix() {
+		App app = new App(new Configuration("local"));
+		Gson gson = app.getInjector().getInstance(Gson.class);
+
+		SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
+			String token = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
+			for (String name : List.of("Kit_Train", "Kit%Plane", "Kitten", "Model Kit_Train", "Model Kit%Plane"))
+				createToy(simulator, gson, token, name, BigDecimal.TEN, Currency.getInstance("USD"));
+
+			for (var example : Map.of("kIT_", "Kit_Train", "kIT%", "Kit%Plane").entrySet()) {
+				Request request = Request.withPath(HttpMethod.GET, "/toys")
+						.queryParameters(Map.of("query", List.of(example.getKey())))
+						.headers(Map.of("Authorization", List.of("Bearer " + token)))
+						.build();
+				MarshaledResponse response = simulator.performHttpRequest(request).getMarshaledResponse();
+				Assertions.assertEquals(200, response.getStatusCode());
+				ToysResponseHolder result = gson.fromJson(responseBodyAsString(response), ToysResponseHolder.class);
+				Assertions.assertEquals(List.of(example.getValue()), result.toys().stream().map(ToyResponse::getName).toList());
+			}
+		});
+	}
+
+	@Test
 	public void testExportToysStreamingNdjson() {
 		App app = new App(new Configuration("local"));
 		Gson gson = app.getInjector().getInstance(Gson.class);
 
 		SokletSimulator.run(app.createSimulatorConfig(), (simulator -> {
-			AccessToken accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			String accessTokenAsString = accessToken.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+			String accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
 			String namePrefix = format("Streaming Export Toy %s", UUID.randomUUID());
 			String firstToyName = format("%s A", namePrefix);
 			String secondToyName = format("%s B", namePrefix);
 
-			createToy(simulator, gson, accessTokenAsString, firstToyName, BigDecimal.valueOf(12.34), Currency.getInstance("USD"));
-			createToy(simulator, gson, accessTokenAsString, secondToyName, BigDecimal.valueOf(56.78), Currency.getInstance("USD"));
+			createToy(simulator, gson, accessToken, firstToyName, BigDecimal.valueOf(12.34), Currency.getInstance("USD"));
+			createToy(simulator, gson, accessToken, secondToyName, BigDecimal.valueOf(56.78), Currency.getInstance("USD"));
 
 			Request request = Request.withPath(HttpMethod.GET, "/toys/export.ndjson")
 					.queryParameters(Map.of("query", List.of(namePrefix)))
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.build();
 
 			MarshaledResponse marshaledResponse = simulator.performHttpRequest(request).getMarshaledResponse();
@@ -274,24 +373,61 @@ public class ToyResourceTests {
 	}
 
 	@Test
+	@Timeout(30)
+	public void updateReturnsNotFoundWhenDeleteCommitsBeforeTheWrite() throws Exception {
+		var updateEntered = new CountDownLatch(1);
+		var deleteFinished = new CountDownLatch(1);
+		var updateMethod = ToyService.class.getMethod("updateToy", ToyUpdateRequest.class);
+		App app = new App(new Configuration("local"), new AbstractModule() {
+			@Override
+			protected void configure() {
+				bindInterceptor(Matchers.subclassesOf(ToyService.class), Matchers.only(updateMethod), call -> {
+					updateEntered.countDown();
+					Assertions.assertTrue(deleteFinished.await(10, TimeUnit.SECONDS));
+					return call.proceed();
+				});
+			}
+		});
+
+		Gson gson = app.getInjector().getInstance(Gson.class);
+		SokletSimulator.run(app.createSimulatorConfig(), simulator -> {
+			String token = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
+			var headers = Map.of("Authorization", List.of("Bearer " + token));
+			var toy = createToy(simulator, gson, token, "Concurrent toy", BigDecimal.TEN, Currency.getInstance("USD")).toy();
+			String path = "/toys/" + toy.getToyId();
+			var update = new ToyUpdateRequest(null, "Updated name", BigDecimal.ONE, Currency.getInstance("USD"));
+			Request put = Request.withPath(HttpMethod.PUT, path).headers(headers)
+					.body(gson.toJson(update).getBytes(StandardCharsets.UTF_8)).build();
+			var pending = CompletableFuture.supplyAsync(() -> simulator.performHttpRequest(put).getMarshaledResponse());
+			try {
+				Assertions.assertTrue(updateEntered.await(10, TimeUnit.SECONDS));
+				var deleted = simulator.performHttpRequest(Request.withPath(HttpMethod.DELETE, path).headers(headers).build());
+				Assertions.assertEquals(204, deleted.getMarshaledResponse().getStatusCode());
+			} finally {
+				deleteFinished.countDown();
+			}
+			Assertions.assertEquals(404, pending.get(10, TimeUnit.SECONDS).getStatusCode());
+		});
+	}
+
+	@Test
 	public void testUpdateToyValidationAndUniqueness() {
 		App app = new App(new Configuration("local"));
 		Gson gson = app.getInjector().getInstance(Gson.class);
 
 		SokletSimulator.run(app.createSimulatorConfig(), (simulator -> {
-			AccessToken accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			String accessTokenAsString = accessToken.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+			String accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
 
-			ToyResponseHolder toyA = createToy(simulator, gson, accessTokenAsString, "Update Toy A", BigDecimal.valueOf(9.99),
+			ToyResponseHolder toyA = createToy(simulator, gson, accessToken, "Update Toy A", BigDecimal.valueOf(9.99),
 					Currency.getInstance("USD"));
-			ToyResponseHolder toyB = createToy(simulator, gson, accessTokenAsString, "Update Toy B", BigDecimal.valueOf(19.99),
+			ToyResponseHolder toyB = createToy(simulator, gson, accessToken, "Update Toy B", BigDecimal.valueOf(19.99),
 					Currency.getInstance("USD"));
 
 			ToyUpdateRequest duplicateUpdateRequest = new ToyUpdateRequest(null, toyB.toy().getName(), BigDecimal.valueOf(9.99),
 					Currency.getInstance("USD"));
 
 			Request updateRequest = Request.withPath(HttpMethod.PUT, format("/toys/%s", toyA.toy().getToyId()))
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(gson.toJson(duplicateUpdateRequest).getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -309,7 +445,7 @@ public class ToyResourceTests {
 					Currency.getInstance("USD"));
 
 			updateRequest = Request.withPath(HttpMethod.PUT, format("/toys/%s", toyA.toy().getToyId()))
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(gson.toJson(invalidUpdateRequest).getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -361,8 +497,7 @@ public class ToyResourceTests {
 
 		SokletSimulator.run(app.createSimulatorConfig(), (simulator -> {
 			// Get an auth token so we can provide to API calls
-			AccessToken accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			String accessTokenAsString = accessToken.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+			String accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
 
 			// Create an expensive toy by calling the API
 			String name = "Expensive Toy";
@@ -372,7 +507,7 @@ public class ToyResourceTests {
 			String requestBodyJson = gson.toJson(new ToyCreateRequest(name, price, currency));
 
 			Request request = Request.withPath(HttpMethod.POST, "/toys")
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(requestBodyJson.getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -388,7 +523,7 @@ public class ToyResourceTests {
 
 			// Now, try to purchase the expensive toy and verify that the backend indicates a CC decline
 			request = Request.withPath(HttpMethod.POST, format("/toys/%s/purchase", expensiveToyId))
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(gson.toJson(Map.of(
 							"creditCardNumber", "4111111111111111",
 							"creditCardExpiration", "2030-01"
@@ -415,7 +550,7 @@ public class ToyResourceTests {
 			requestBodyJson = gson.toJson(new ToyCreateRequest(name, price, currency));
 
 			request = Request.withPath(HttpMethod.POST, "/toys")
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(requestBodyJson.getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -431,7 +566,7 @@ public class ToyResourceTests {
 
 			// Now, try to purchase the cheap toy and verify that we don't get declined
 			request = Request.withPath(HttpMethod.POST, format("/toys/%s/purchase", cheapToyId))
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(gson.toJson(Map.of(
 							"creditCardNumber", "4111111111111111",
 							"creditCardExpiration", "2030-01"
@@ -455,7 +590,7 @@ public class ToyResourceTests {
 	}
 
 	@NonNull
-	private AccessToken acquireAccessToken(@NonNull App app,
+	private String acquireAccessToken(@NonNull App app,
 																				 @NonNull String emailAddress,
 																				 @NonNull String password) {
 		requireNonNull(app);
@@ -464,19 +599,9 @@ public class ToyResourceTests {
 
 		AccountService accountService = app.getInjector().getInstance(AccountService.class);
 
-		// Hold reference to data inside of the closure.
-		AtomicReference<AccessToken> holder = new AtomicReference<>();
-
-		CurrentContext.with(Locale.US, ZoneId.of("America/New_York")).build().run(() -> {
-			// Ask the backend for an access token
-			AccountAuthenticateRequest accountAuthenticateRequest = new AccountAuthenticateRequest(emailAddress, password);
-			AccessToken accessToken = accountService.authenticateAccount(accountAuthenticateRequest);
-
-			// "Warp" the token outside the closure so it can be returned
-			holder.set(accessToken);
-		});
-
-		return holder.get();
+		return CurrentContext.with(Locale.US, ZoneId.of("America/New_York")).build().run(() ->
+				accountService.authenticateAccount(new AccountAuthenticateRequest(emailAddress, password))
+						.accessToken());
 	}
 
 	@NonNull
@@ -518,13 +643,12 @@ public class ToyResourceTests {
 		Gson gson = app.getInjector().getInstance(Gson.class);
 
 		SokletSimulator.run(app.createSimulatorConfig(), (simulator -> {
-			AccessToken accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			String accessTokenAsString = accessToken.toStringRepresentation(app.getConfiguration().getKeyPair().getPrivate());
+			String accessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
 
 			String requestBodyJson = gson.toJson(new ToyCreateRequest("Localized Toy", BigDecimal.valueOf(12.34), Currency.getInstance("USD")));
 
 			Request createRequest = Request.withPath(HttpMethod.POST, "/toys")
-					.headers(Map.of("Authorization", List.of("Bearer " + accessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + accessToken)))
 					.body(requestBodyJson.getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -575,23 +699,19 @@ public class ToyResourceTests {
 		List<SseEvent> employeeEvents = new ArrayList<>();
 
 		SokletSimulator.run(app.createSimulatorConfig(), (simulator -> {
-			PrivateKey privateKey = app.getConfiguration().getKeyPair().getPrivate();
-			AccessToken adminAccessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
-			AccessToken employeeAccessToken = acquireAccessToken(app, "employee@soklet.com", "employee-password");
+			String adminAccessToken = acquireAccessToken(app, "admin@soklet.com", "administrator-password");
+			String employeeAccessToken = acquireAccessToken(app, "employee@soklet.com", "employee-password");
 
-			String adminAccessTokenAsString = adminAccessToken.toStringRepresentation(privateKey);
-			String employeeAccessTokenAsString = employeeAccessToken.toStringRepresentation(privateKey);
+			String adminSseAccessToken = acquireSseAccessToken(simulator, gson, adminAccessToken);
+			String employeeSseAccessToken = acquireSseAccessToken(simulator, gson, employeeAccessToken);
 
-			AccessToken adminSseAccessToken = acquireSseAccessToken(simulator, gson, adminAccessTokenAsString);
-			AccessToken employeeSseAccessToken = acquireSseAccessToken(simulator, gson, employeeAccessTokenAsString);
-
-			HandshakeAccepted adminHandshake = performSseHandshake(simulator, adminSseAccessToken.toStringRepresentation(privateKey),
+			HandshakeAccepted adminHandshake = performSseHandshake(simulator, adminSseAccessToken,
 					Map.of(
 							"Accept-Language", List.of("de-DE"),
 							"Time-Zone", List.of("Europe/Berlin")
 					));
 
-			HandshakeAccepted employeeHandshake = performSseHandshake(simulator, employeeSseAccessToken.toStringRepresentation(privateKey),
+			HandshakeAccepted employeeHandshake = performSseHandshake(simulator, employeeSseAccessToken,
 					Map.of(
 							"Accept-Language", List.of("en-US"),
 							"Time-Zone", List.of("America/New_York")
@@ -603,7 +723,7 @@ public class ToyResourceTests {
 			String requestBodyJson = gson.toJson(new ToyCreateRequest("Sse Toy", BigDecimal.valueOf(12.34), Currency.getInstance("USD")));
 
 			Request createRequest = Request.withPath(HttpMethod.POST, "/toys")
-					.headers(Map.of("Authorization", List.of("Bearer " + adminAccessTokenAsString)))
+					.headers(Map.of("Authorization", List.of("Bearer " + adminAccessToken)))
 					.body(requestBodyJson.getBytes(StandardCharsets.UTF_8))
 					.build();
 
@@ -624,7 +744,7 @@ public class ToyResourceTests {
 	}
 
 	@NonNull
-	private AccessToken acquireSseAccessToken(@NonNull Simulator simulator,
+	private String acquireSseAccessToken(@NonNull Simulator simulator,
 																						@NonNull Gson gson,
 																						@NonNull String accessToken) {
 		requireNonNull(simulator);
@@ -666,6 +786,8 @@ public class ToyResourceTests {
 			return handshakeAccepted;
 		if (requestResult instanceof HandshakeRejected handshakeRejected)
 			Assertions.fail("SSE handshake rejected: " + handshakeRejected);
+		if (requestResult instanceof TerminatedDuringEstablishment ended)
+			Assertions.fail("SSE connection terminated during establishment with " + ended.getStreamTermination().getReason());
 		if (requestResult instanceof RequestFailed requestFailed)
 			Assertions.fail("SSE request failed: " + requestFailed);
 
